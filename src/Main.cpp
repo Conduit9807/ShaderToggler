@@ -40,7 +40,10 @@
 #include "CDataFile.h"
 #include "ToggleGroup.h"
 #include <vector>
+#include <map>
+#include <algorithm>
 #include <filesystem>
+#include <mutex>
 
 using namespace reshade::api;
 using namespace ShaderToggler;
@@ -52,6 +55,12 @@ struct __declspec(uuid("038B03AA-4C75-443B-A695-752D80797037")) CommandListDataC
     uint64_t activePixelShaderPipeline;
     uint64_t activeVertexShaderPipeline;
 	uint64_t activeComputeShaderPipeline;
+	
+	// Index buffer state
+	uint64_t boundIndexBufferHandle;
+	uint64_t boundIndexBufferOffset;
+	uint32_t boundIndexBufferSize;
+	uint32_t boundIndexSize;
 };
 
 #define FRAMECOUNT_COLLECTION_PHASE_DEFAULT 250;
@@ -68,6 +77,11 @@ static atomic_int g_toggleGroupIdShaderEditing = -1;
 static float g_overlayOpacity = 1.0f;
 static int g_startValueFramecountCollectionPhase = FRAMECOUNT_COLLECTION_PHASE_DEFAULT;
 static std::string g_iniFileName = "";
+
+static std::map<uint32_t, std::vector<IndexBufferFilter>> g_collectedVertexIndexBuffers;
+static std::map<uint32_t, std::vector<IndexBufferFilter>> g_markedVertexIndexBuffers;
+static int g_activeHuntedIndexBufferIndex = -1;
+static std::mutex g_indexBufferMutex;
 
 /// <summary>
 /// Calculates a crc32 hash from the passed in shader bytecode. The hash is used to identity the shader in future runs.
@@ -170,6 +184,31 @@ static void onResetCommandList(command_list *commandList)
 	commandListData.activePixelShaderPipeline = -1;
 	commandListData.activeVertexShaderPipeline = -1;
 	commandListData.activeComputeShaderPipeline = -1;
+	commandListData.boundIndexBufferHandle = 0;
+	commandListData.boundIndexBufferOffset = 0;
+	commandListData.boundIndexBufferSize = 0;
+	commandListData.boundIndexSize = 0;
+}
+
+static void onBindIndexBuffer(command_list *commandList, resource buffer, uint64_t offset, uint32_t index_size)
+{
+	if (nullptr == commandList)
+	{
+		return;
+	}
+	CommandListDataContainer &commandListData = commandList->get_private_data<CommandListDataContainer>();
+	commandListData.boundIndexBufferHandle = buffer.handle;
+	commandListData.boundIndexBufferOffset = offset;
+	commandListData.boundIndexSize = index_size;
+	if (buffer.handle != 0)
+	{
+		resource_desc desc = commandList->get_device()->get_resource_desc(buffer);
+		commandListData.boundIndexBufferSize = static_cast<uint32_t>(desc.buffer.size);
+	}
+	else
+	{
+		commandListData.boundIndexBufferSize = 0;
+	}
 }
 
 
@@ -220,6 +259,46 @@ static void displayShaderManagerInfo(ShaderManager& toDisplay, const char* shade
 		if(toDisplay.isHuntedShaderMarked())
 		{
 			displayIsPartOfToggleGroup();
+		}
+		
+		if (strcmp(shaderType, "vertex") == 0)
+		{
+			uint32_t vsHash = toDisplay.getActiveHuntedShaderHash();
+			if (vsHash > 0)
+			{
+				std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+				auto colIt = g_collectedVertexIndexBuffers.find(vsHash);
+				int colCount = (colIt != g_collectedVertexIndexBuffers.end()) ? static_cast<int>(colIt->second.size()) : 0;
+				
+				auto markIt = g_markedVertexIndexBuffers.find(vsHash);
+				int markCount = (markIt != g_markedVertexIndexBuffers.end()) ? static_cast<int>(markIt->second.size()) : 0;
+				
+				ImGui::Text("Index buffer hunting: %d collected, %d marked.", colCount, markCount);
+				if (g_activeHuntedIndexBufferIndex == -1)
+				{
+					ImGui::Text("Current selected index buffer: All (Entire Vertex Shader is hidden)");
+				}
+				else if (g_activeHuntedIndexBufferIndex < colCount)
+				{
+					const auto& filter = colIt->second[g_activeHuntedIndexBufferIndex];
+					ImGui::Text("Current selected index buffer: %d / %d (Size: %llu, Offset: %llu, Count: %u)", 
+								g_activeHuntedIndexBufferIndex + 1, colCount, 
+								filter.index_buffer_size, filter.index_buffer_offset, filter.index_count);
+					
+					bool isMarked = false;
+					if (markIt != g_markedVertexIndexBuffers.end())
+					{
+						isMarked = std::find(markIt->second.begin(), markIt->second.end(), filter) != markIt->second.end();
+					}
+					if (isMarked)
+					{
+						ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.0f, 1.0f));
+						ImGui::SameLine();
+						ImGui::Text(" [Index buffer is marked]");
+						ImGui::PopStyleColor();
+					}
+				}
+			}
 		}
 	}
 }
@@ -357,7 +436,7 @@ static void onBindPipeline(command_list* commandList, pipeline_stage stages, pip
 /// </summary>
 /// <param name="commandList"></param>
 /// <returns>true if the draw call has to be blocked</returns>
-bool blockDrawCallForCommandList(command_list* commandList)
+bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = false, uint32_t index_count = 0, uint32_t first_index = 0, int32_t vertex_offset = 0, bool isIndirect = false)
 {
 	if(nullptr==commandList)
 	{
@@ -371,12 +450,104 @@ bool blockDrawCallForCommandList(command_list* commandList)
 	{
 		blockCall |= group.isBlockedPixelShader(shaderHash);
 	}
+	
 	shaderHash = g_vertexShaderManager.getShaderHash(commandListData.activeVertexShaderPipeline);
-	blockCall |= g_vertexShaderManager.isBlockedShader(shaderHash);
-	for(auto& group : g_toggleGroups)
+	if (shaderHash > 0)
 	{
-		blockCall |= group.isBlockedVertexShader(shaderHash);
+		bool vsBlocked = false;
+		if (g_vertexShaderManager.isInHuntingMode())
+		{
+			if (g_vertexShaderManager.getActiveHuntedShaderHash() == shaderHash)
+			{
+				if (g_activeHuntedIndexBufferIndex == -1)
+				{
+					vsBlocked = true;
+				}
+				else
+				{
+					std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+					auto it = g_collectedVertexIndexBuffers.find(shaderHash);
+					if (it != g_collectedVertexIndexBuffers.end() && g_activeHuntedIndexBufferIndex < it->second.size())
+					{
+						const auto& filter = it->second[g_activeHuntedIndexBufferIndex];
+						if (isIndexed && 
+							commandListData.boundIndexBufferSize == filter.index_buffer_size &&
+							commandListData.boundIndexBufferOffset == filter.index_buffer_offset &&
+							commandListData.boundIndexSize == filter.index_size)
+						{
+							if (isIndirect || filter.index_count == 0)
+							{
+								vsBlocked = true;
+							}
+							else if (index_count == filter.index_count &&
+									 first_index == filter.first_index &&
+									 vertex_offset == filter.vertex_offset)
+							{
+								vsBlocked = true;
+							}
+						}
+					}
+				}
+			}
+			
+			if (!vsBlocked && g_vertexShaderManager.isHuntedShaderMarked() && g_vertexShaderManager.getMarkedShaderHashes().count(shaderHash))
+			{
+				std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+				auto it = g_markedVertexIndexBuffers.find(shaderHash);
+				if (it == g_markedVertexIndexBuffers.end() || it->second.empty())
+				{
+					vsBlocked = true;
+				}
+				else
+				{
+					if (isIndexed)
+					{
+						for (const auto& filter : it->second)
+						{
+							if (commandListData.boundIndexBufferSize == filter.index_buffer_size &&
+								commandListData.boundIndexBufferOffset == filter.index_buffer_offset &&
+								commandListData.boundIndexSize == filter.index_size)
+							{
+								if (isIndirect || filter.index_count == 0)
+								{
+									vsBlocked = true;
+									break;
+								}
+								else if (index_count == filter.index_count &&
+										 first_index == filter.first_index &&
+										 vertex_offset == filter.vertex_offset)
+								{
+									vsBlocked = true;
+									break;
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		
+		if (!vsBlocked)
+		{
+			for (auto& group : g_toggleGroups)
+			{
+				if (group.isBlockedVertexShader(shaderHash, isIndexed, 
+												commandListData.boundIndexBufferSize, 
+												commandListData.boundIndexBufferOffset, 
+												commandListData.boundIndexSize, 
+												index_count, 
+												first_index, 
+												vertex_offset))
+				{
+					vsBlocked = true;
+					break;
+				}
+			}
+		}
+		
+		blockCall |= vsBlocked;
 	}
+
 	shaderHash = g_computeShaderManager.getShaderHash(commandListData.activeComputeShaderPipeline);
 	blockCall |= g_computeShaderManager.isBlockedShader(shaderHash);
 	for(auto& group : g_toggleGroups)
@@ -386,32 +557,73 @@ bool blockDrawCallForCommandList(command_list* commandList)
 	return blockCall;
 }
 
-
 static bool onDraw(command_list* commandList, uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex, uint32_t first_instance)
 {
-	// check if for this command list the active shader handles are part of the blocked set. If so, return true
-	return blockDrawCallForCommandList(commandList);
+	return blockDrawCallForCommandList(commandList, false, 0, 0, 0, false);
 }
-
 
 static bool onDrawIndexed(command_list* commandList, uint32_t index_count, uint32_t instance_count, uint32_t first_index, int32_t vertex_offset, uint32_t first_instance)
 {
-	// same as onDraw
-	return blockDrawCallForCommandList(commandList);
-}
+	if (g_activeCollectorFrameCounter > 0)
+	{
+		const CommandListDataContainer &commandListData = commandList->get_private_data<CommandListDataContainer>();
+		uint32_t vsHash = g_vertexShaderManager.getShaderHash(commandListData.activeVertexShaderPipeline);
+		if (vsHash > 0 && commandListData.boundIndexBufferHandle != 0)
+		{
+			IndexBufferFilter filter;
+			filter.index_buffer_size = commandListData.boundIndexBufferSize;
+			filter.index_buffer_offset = commandListData.boundIndexBufferOffset;
+			filter.index_size = commandListData.boundIndexSize;
+			filter.index_count = index_count;
+			filter.first_index = first_index;
+			filter.vertex_offset = vertex_offset;
 
+			std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+			auto& filters = g_collectedVertexIndexBuffers[vsHash];
+			if (std::find(filters.begin(), filters.end(), filter) == filters.end())
+			{
+				filters.push_back(filter);
+			}
+		}
+	}
+	return blockDrawCallForCommandList(commandList, true, index_count, first_index, vertex_offset, false);
+}
 
 static bool onDrawOrDispatchIndirect(command_list* commandList, indirect_command type, resource buffer, uint64_t offset, uint32_t draw_count, uint32_t stride)
 {
+	if (type == indirect_command::draw_indexed)
+	{
+		if (g_activeCollectorFrameCounter > 0)
+		{
+			const CommandListDataContainer &commandListData = commandList->get_private_data<CommandListDataContainer>();
+			uint32_t vsHash = g_vertexShaderManager.getShaderHash(commandListData.activeVertexShaderPipeline);
+			if (vsHash > 0 && commandListData.boundIndexBufferHandle != 0)
+			{
+				IndexBufferFilter filter;
+				filter.index_buffer_size = commandListData.boundIndexBufferSize;
+				filter.index_buffer_offset = commandListData.boundIndexBufferOffset;
+				filter.index_size = commandListData.boundIndexSize;
+				filter.index_count = 0; // Wildcard
+				filter.first_index = 0;
+				filter.vertex_offset = 0;
+
+				std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+				auto& filters = g_collectedVertexIndexBuffers[vsHash];
+				if (std::find(filters.begin(), filters.end(), filter) == filters.end())
+				{
+					filters.push_back(filter);
+				}
+			}
+		}
+		return blockDrawCallForCommandList(commandList, true, 0, 0, 0, true);
+	}
+	
 	switch(type)
 	{
 		case indirect_command::unknown:
 		case indirect_command::draw:
-		case indirect_command::draw_indexed:
 		case indirect_command::dispatch:
-			// same as OnDraw
-			return blockDrawCallForCommandList(commandList);
-		// the rest aren't blocked
+			return blockDrawCallForCommandList(commandList, false, 0, 0, 0, false);
 	}
 	return false;
 }
@@ -464,15 +676,104 @@ static void onReshadePresent(effect_runtime* runtime)
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD4))
 	{
-		g_vertexShaderManager.huntPreviousShader(runtime->is_key_down(VK_CONTROL));
+		if (runtime->is_key_down(VK_SHIFT) || runtime->is_key_down(VK_MENU))
+		{
+			uint32_t activeVS = g_vertexShaderManager.getActiveHuntedShaderHash();
+			if (activeVS > 0)
+			{
+				std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+				auto it = g_collectedVertexIndexBuffers.find(activeVS);
+				if (it != g_collectedVertexIndexBuffers.end() && !it->second.empty())
+				{
+					int count = static_cast<int>(it->second.size());
+					if (g_activeHuntedIndexBufferIndex == -1)
+					{
+						g_activeHuntedIndexBufferIndex = count - 1;
+					}
+					else if (g_activeHuntedIndexBufferIndex == 0)
+					{
+						g_activeHuntedIndexBufferIndex = -1;
+					}
+					else
+					{
+						g_activeHuntedIndexBufferIndex--;
+					}
+				}
+			}
+		}
+		else
+		{
+			g_vertexShaderManager.huntPreviousShader(runtime->is_key_down(VK_CONTROL));
+			g_activeHuntedIndexBufferIndex = -1;
+		}
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD5))
 	{
-		g_vertexShaderManager.huntNextShader(runtime->is_key_down(VK_CONTROL));
+		if (runtime->is_key_down(VK_SHIFT) || runtime->is_key_down(VK_MENU))
+		{
+			uint32_t activeVS = g_vertexShaderManager.getActiveHuntedShaderHash();
+			if (activeVS > 0)
+			{
+				std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+				auto it = g_collectedVertexIndexBuffers.find(activeVS);
+				if (it != g_collectedVertexIndexBuffers.end() && !it->second.empty())
+				{
+					int count = static_cast<int>(it->second.size());
+					if (g_activeHuntedIndexBufferIndex == -1)
+					{
+						g_activeHuntedIndexBufferIndex = 0;
+					}
+					else if (g_activeHuntedIndexBufferIndex >= count - 1)
+					{
+						g_activeHuntedIndexBufferIndex = -1;
+					}
+					else
+					{
+						g_activeHuntedIndexBufferIndex++;
+					}
+				}
+			}
+		}
+		else
+		{
+			g_vertexShaderManager.huntNextShader(runtime->is_key_down(VK_CONTROL));
+			g_activeHuntedIndexBufferIndex = -1;
+		}
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD6))
 	{
-		g_vertexShaderManager.toggleMarkOnHuntedShader();
+		if (runtime->is_key_down(VK_SHIFT) || runtime->is_key_down(VK_MENU))
+		{
+			uint32_t activeVS = g_vertexShaderManager.getActiveHuntedShaderHash();
+			if (activeVS > 0 && g_activeHuntedIndexBufferIndex >= 0)
+			{
+				std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+				auto it = g_collectedVertexIndexBuffers.find(activeVS);
+				if (it != g_collectedVertexIndexBuffers.end() && g_activeHuntedIndexBufferIndex < it->second.size())
+				{
+					const auto& filter = it->second[g_activeHuntedIndexBufferIndex];
+					auto& marked = g_markedVertexIndexBuffers[activeVS];
+					auto findIt = std::find(marked.begin(), marked.end(), filter);
+					if (findIt != marked.end())
+					{
+						marked.erase(findIt);
+					}
+					else
+					{
+						marked.push_back(filter);
+					}
+					
+					if (!g_vertexShaderManager.isHuntedShaderMarked())
+					{
+						g_vertexShaderManager.toggleMarkOnHuntedShader();
+					}
+				}
+			}
+		}
+		else
+		{
+			g_vertexShaderManager.toggleMarkOnHuntedShader();
+		}
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD7))
 	{
@@ -532,12 +833,19 @@ void endShaderEditing(bool acceptCollectedShaderHashes, ToggleGroup& groupEditin
 {
 	if(acceptCollectedShaderHashes && g_toggleGroupIdShaderEditing == groupEditing.getId())
 	{
-		groupEditing.storeCollectedHashes(g_pixelShaderManager.getMarkedShaderHashes(), g_vertexShaderManager.getMarkedShaderHashes(), g_computeShaderManager.getMarkedShaderHashes());
+		groupEditing.storeCollectedHashes(g_pixelShaderManager.getMarkedShaderHashes(), g_vertexShaderManager.getMarkedShaderHashes(), g_computeShaderManager.getMarkedShaderHashes(), g_markedVertexIndexBuffers);
 		g_pixelShaderManager.stopHuntingMode();
 		g_vertexShaderManager.stopHuntingMode();
 		g_computeShaderManager.stopHuntingMode();
 	}
 	g_toggleGroupIdShaderEditing = -1;
+	
+	{
+		std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+		g_collectedVertexIndexBuffers.clear();
+		g_markedVertexIndexBuffers.clear();
+		g_activeHuntedIndexBufferIndex = -1;
+	}
 }
 
 
@@ -560,6 +868,13 @@ void startShaderEditing(ToggleGroup& groupEditing)
 	g_pixelShaderManager.startHuntingMode(groupEditing.getPixelShaderHashes());
 	g_vertexShaderManager.startHuntingMode(groupEditing.getVertexShaderHashes());
 	g_computeShaderManager.startHuntingMode(groupEditing.getComputeShaderHashes());
+
+	{
+		std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+		g_collectedVertexIndexBuffers.clear();
+		g_markedVertexIndexBuffers = groupEditing.getVertexShaderIndexBufferFilters();
+		g_activeHuntedIndexBufferIndex = -1;
+	}
 
 	// after copying them to the managers, we can now clear the group's shader.
 	groupEditing.clearHashes();
@@ -599,6 +914,8 @@ static void displaySettings(reshade::api::effect_runtime* runtime)
 		ImGui::TextUnformatted("* Numpad 4 and Numpad 5: previous/next vertex shader");
 		ImGui::TextUnformatted("* Ctrl + Numpad 4 and Ctrl + Numpad 5: previous/next marked vertex shader in the group");
 		ImGui::TextUnformatted("* Numpad 6: mark/unmark the current vertex shader as being part of the group");
+		ImGui::TextUnformatted("* Alt + Numpad 4 / 5 (or Shift + Numpad 4 / 5): previous/next index buffer in the active vertex shader (Alt is recommended to avoid Windows NumLock conflicts)");
+		ImGui::TextUnformatted("* Alt + Numpad 6 (or Shift + Numpad 6): mark/unmark the current index buffer");
 		ImGui::TextUnformatted("* Numpad 7 and Numpad 8: previous/next compute shader");
 		ImGui::TextUnformatted("* Ctrl + Numpad 7 and Ctrl + Numpad 8: previous/next marked compute shader in the group");
 		ImGui::TextUnformatted("* Numpad 9: mark/unmark the current compute shader as being part of the group");
@@ -754,6 +1071,12 @@ static void displaySettings(reshade::api::effect_runtime* runtime)
 			g_toggleGroupIdShaderEditing = -1;
 			g_pixelShaderManager.stopHuntingMode();
 			g_vertexShaderManager.stopHuntingMode();
+			g_computeShaderManager.stopHuntingMode();
+			
+			std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+			g_collectedVertexIndexBuffers.clear();
+			g_markedVertexIndexBuffers.clear();
+			g_activeHuntedIndexBufferIndex = -1;
 		}
 		for(const auto& group : toRemove)
 		{
@@ -798,6 +1121,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
 			reshade::register_event<reshade::addon_event::reshade_overlay>(onReshadeOverlay);
 			reshade::register_event<reshade::addon_event::reshade_present>(onReshadePresent);
 			reshade::register_event<reshade::addon_event::bind_pipeline>(onBindPipeline);
+			reshade::register_event<reshade::addon_event::bind_index_buffer>(onBindIndexBuffer);
 			reshade::register_event<reshade::addon_event::draw>(onDraw);
 			reshade::register_event<reshade::addon_event::draw_indexed>(onDrawIndexed);
 			reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(onDrawOrDispatchIndirect);
@@ -811,6 +1135,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
 		reshade::unregister_event<reshade::addon_event::init_pipeline>(onInitPipeline);
 		reshade::unregister_event<reshade::addon_event::reshade_overlay>(onReshadeOverlay);
 		reshade::unregister_event<reshade::addon_event::bind_pipeline>(onBindPipeline);
+		reshade::unregister_event<reshade::addon_event::bind_index_buffer>(onBindIndexBuffer);
 		reshade::unregister_event<reshade::addon_event::draw>(onDraw);
 		reshade::unregister_event<reshade::addon_event::draw_indexed>(onDrawIndexed);
 		reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(onDrawOrDispatchIndirect);

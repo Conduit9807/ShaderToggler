@@ -66,7 +66,10 @@ namespace ShaderToggler
 	}
 
 
-	void ToggleGroup::storeCollectedHashes(const std::unordered_set<uint32_t> pixelShaderHashes, const std::unordered_set<uint32_t> vertexShaderHashes, const std::unordered_set<uint32_t> computeShaderHashes)
+	void ToggleGroup::storeCollectedHashes(const std::unordered_set<uint32_t> pixelShaderHashes,
+	                                      const std::unordered_set<uint32_t> vertexShaderHashes,
+	                                      const std::unordered_set<uint32_t> computeShaderHashes,
+	                                      const std::map<uint32_t, std::vector<IndexBufferFilter>>& vertexShaderIndexBufferFilters)
 	{
 		clearHashes();
 
@@ -82,6 +85,11 @@ namespace ShaderToggler
 		{
 			_computeShaderHashes.emplace(hash);
 		}
+		for(const auto& [hash, filters] : vertexShaderIndexBufferFilters)
+		{
+			_vertexShaderHashes.emplace(hash);
+			_vertexShaderIndexBufferFilters[hash] = filters;
+		}
 	}
 
 
@@ -91,9 +99,46 @@ namespace ShaderToggler
 	}
 
 
-	bool ToggleGroup::isBlockedVertexShader(uint32_t shaderHash)
+	bool ToggleGroup::isBlockedVertexShader(uint32_t shaderHash, bool isIndexed, uint64_t indexBufferSize, uint64_t indexBufferOffset, uint32_t indexSize, uint32_t indexCount, uint32_t firstIndex, int32_t vertexOffset)
 	{
-		return _isActive && (_vertexShaderHashes.count(shaderHash) == 1);
+		if (!_isActive || _vertexShaderHashes.count(shaderHash) == 0)
+		{
+			return false;
+		}
+
+		auto it = _vertexShaderIndexBufferFilters.find(shaderHash);
+		if (it == _vertexShaderIndexBufferFilters.end() || it->second.empty())
+		{
+			// No index buffer filters, so the entire vertex shader is blocked
+			return true;
+		}
+
+		// There are index buffer filters, so we only block if the draw call parameters match one of them
+		if (!isIndexed)
+		{
+			return false;
+		}
+
+		for (const auto& filter : it->second)
+		{
+			if (filter.index_buffer_size == indexBufferSize &&
+				filter.index_buffer_offset == indexBufferOffset &&
+				filter.index_size == indexSize)
+			{
+				if (filter.index_count == 0 || indexCount == 0)
+				{
+					return true;
+				}
+				else if (filter.index_count == indexCount &&
+						 filter.first_index == firstIndex &&
+						 filter.vertex_offset == vertexOffset)
+				{
+					return true;
+				}
+			}
+		}
+
+		return false;
 	}
 
 
@@ -108,6 +153,7 @@ namespace ShaderToggler
 		_pixelShaderHashes.clear();
 		_vertexShaderHashes.clear();
 		_computeShaderHashes.clear();
+		_vertexShaderIndexBufferFilters.clear();
 	}
 
 
@@ -132,6 +178,29 @@ namespace ShaderToggler
 		for(const auto hash: _vertexShaderHashes)
 		{
 			iniFile.SetUInt("ShaderHash" + std::to_string(counter), hash, "", vertexHashesCategory);
+			
+			// Save index buffer filters for this vertex shader if there are any
+			auto it = _vertexShaderIndexBufferFilters.find(hash);
+			if (it != _vertexShaderIndexBufferFilters.end() && !it->second.empty())
+			{
+				iniFile.SetInt("ShaderHash" + std::to_string(counter) + "_IndexBufferFilterCount", it->second.size(), "", vertexHashesCategory);
+				int filterIndex = 0;
+				for (const auto& filter : it->second)
+				{
+					std::string keyPrefix = "ShaderHash" + std::to_string(counter) + "_IndexBufferFilter" + std::to_string(filterIndex) + "_";
+					iniFile.SetValue(keyPrefix + "BufferSize", std::to_string(filter.index_buffer_size), "", vertexHashesCategory);
+					iniFile.SetValue(keyPrefix + "BufferOffset", std::to_string(filter.index_buffer_offset), "", vertexHashesCategory);
+					iniFile.SetUInt(keyPrefix + "IndexSize", filter.index_size, "", vertexHashesCategory);
+					iniFile.SetUInt(keyPrefix + "IndexCount", filter.index_count, "", vertexHashesCategory);
+					iniFile.SetUInt(keyPrefix + "FirstIndex", filter.first_index, "", vertexHashesCategory);
+					iniFile.SetInt(keyPrefix + "VertexOffset", filter.vertex_offset, "", vertexHashesCategory);
+					filterIndex++;
+				}
+			}
+			else
+			{
+				iniFile.SetInt("ShaderHash" + std::to_string(counter) + "_IndexBufferFilterCount", 0, "", vertexHashesCategory);
+			}
 			counter++;
 		}
 		iniFile.SetUInt("AmountHashes", counter, "", vertexHashesCategory);
@@ -206,6 +275,31 @@ namespace ShaderToggler
 			if(hash!=UINT_MAX)
 			{
 				_vertexShaderHashes.emplace(hash);
+				
+				// Load index buffer filters for this vertex shader
+				int filterCount = iniFile.GetInt("ShaderHash" + std::to_string(i) + "_IndexBufferFilterCount", vertexHashesCategory);
+				if (filterCount > 0 && filterCount != INT_MIN)
+				{
+					std::vector<IndexBufferFilter> filters;
+					for (int filterIndex = 0; filterIndex < filterCount; filterIndex++)
+					{
+						std::string keyPrefix = "ShaderHash" + std::to_string(i) + "_IndexBufferFilter" + std::to_string(filterIndex) + "_";
+						IndexBufferFilter filter;
+						
+						std::string bufferSizeStr = iniFile.GetValue(keyPrefix + "BufferSize", vertexHashesCategory);
+						std::string bufferOffsetStr = iniFile.GetValue(keyPrefix + "BufferOffset", vertexHashesCategory);
+						
+						filter.index_buffer_size = bufferSizeStr.empty() ? 0 : std::stoull(bufferSizeStr);
+						filter.index_buffer_offset = bufferOffsetStr.empty() ? 0 : std::stoull(bufferOffsetStr);
+						filter.index_size = iniFile.GetUInt(keyPrefix + "IndexSize", vertexHashesCategory);
+						filter.index_count = iniFile.GetUInt(keyPrefix + "IndexCount", vertexHashesCategory);
+						filter.first_index = iniFile.GetUInt(keyPrefix + "FirstIndex", vertexHashesCategory);
+						filter.vertex_offset = iniFile.GetInt(keyPrefix + "VertexOffset", vertexHashesCategory);
+						
+						filters.push_back(filter);
+					}
+					_vertexShaderIndexBufferFilters[hash] = filters;
+				}
 			}
 		}
 

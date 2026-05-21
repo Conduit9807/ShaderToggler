@@ -33,12 +33,34 @@
 
 #include <string>
 #include <unordered_set>
+#include <map>
+#include <vector>
 
 #include "CDataFile.h"
 #include "KeyData.h"
 
 namespace ShaderToggler
 {
+	struct IndexBufferFilter
+	{
+		uint64_t index_buffer_size;
+		uint64_t index_buffer_offset;
+		uint32_t index_size;
+		uint32_t index_count;
+		uint32_t first_index;
+		int32_t vertex_offset;
+
+		bool operator==(const IndexBufferFilter& other) const
+		{
+			return index_buffer_size == other.index_buffer_size &&
+			       index_buffer_offset == other.index_buffer_offset &&
+			       index_size == other.index_size &&
+			       index_count == other.index_count &&
+			       first_index == other.first_index &&
+			       vertex_offset == other.vertex_offset;
+		}
+	};
+
 	class ToggleGroup
 	{
 	public:
@@ -61,9 +83,12 @@ namespace ShaderToggler
 		/// <param name="iniFile"></param>
 		/// <param name="groupCounter">if -1, the ini file is in the pre-1.0 format</param>
 		void loadState(CDataFile& iniFile, int groupCounter);
-		void storeCollectedHashes(const std::unordered_set<uint32_t> pixelShaderHashes, const std::unordered_set<uint32_t> vertexShaderHashes, const std::unordered_set<uint32_t> computeShaderHashes);
+		void storeCollectedHashes(const std::unordered_set<uint32_t> pixelShaderHashes,
+		                          const std::unordered_set<uint32_t> vertexShaderHashes,
+		                          const std::unordered_set<uint32_t> computeShaderHashes,
+		                          const std::map<uint32_t, std::vector<IndexBufferFilter>>& vertexShaderIndexBufferFilters);
 		bool isBlockedPixelShader(uint32_t shaderHash);
-		bool isBlockedVertexShader(uint32_t shaderHash);
+		bool isBlockedVertexShader(uint32_t shaderHash, bool isIndexed, uint64_t indexBufferSize, uint64_t indexBufferOffset, uint32_t indexSize, uint32_t indexCount, uint32_t firstIndex, int32_t vertexOffset);
 		bool isBlockedComputeShader(uint32_t shaderHash);
 		void clearHashes();
 
@@ -82,6 +107,7 @@ namespace ShaderToggler
 		std::unordered_set<uint32_t> getPixelShaderHashes() const { return _pixelShaderHashes;}
 		std::unordered_set<uint32_t> getVertexShaderHashes() const { return _vertexShaderHashes;}
 		std::unordered_set<uint32_t> getComputeShaderHashes() const { return _computeShaderHashes; }
+		std::map<uint32_t, std::vector<IndexBufferFilter>> getVertexShaderIndexBufferFilters() const { return _vertexShaderIndexBufferFilters; }
 		bool isToggleKeyPressed(const reshade::api::effect_runtime* runtime) { return _keyData.isKeyPressed(runtime);}
 		
 		bool operator==(const ToggleGroup& rhs)
@@ -96,6 +122,7 @@ namespace ShaderToggler
 		std::unordered_set<uint32_t> _vertexShaderHashes;
 		std::unordered_set<uint32_t> _pixelShaderHashes;
 		std::unordered_set<uint32_t> _computeShaderHashes;
+		std::map<uint32_t, std::vector<IndexBufferFilter>> _vertexShaderIndexBufferFilters;
 		bool _isActive;				// true means the group is actively toggled (so the hashes have to be hidden).
 		bool _isEditing;			// true means the group is actively edited (name, key)
 		bool _isActiveAtStartup;	// true means the group is active when the host game is started and the toggler has loaded the groups.
