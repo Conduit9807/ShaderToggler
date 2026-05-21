@@ -61,6 +61,12 @@ struct __declspec(uuid("038B03AA-4C75-443B-A695-752D80797037")) CommandListDataC
 	uint64_t boundIndexBufferOffset;
 	uint32_t boundIndexBufferSize;
 	uint32_t boundIndexSize;
+
+	// Vertex buffer state
+	uint64_t boundVertexBufferHandle;
+	uint64_t boundVertexBufferOffset;
+	uint32_t boundVertexBufferSize;
+	uint32_t boundVertexBufferStride;
 };
 
 #define FRAMECOUNT_COLLECTION_PHASE_DEFAULT 250;
@@ -82,6 +88,9 @@ static std::map<uint32_t, std::vector<IndexBufferFilter>> g_collectedVertexIndex
 static std::map<uint32_t, std::vector<IndexBufferFilter>> g_markedVertexIndexBuffers;
 static int g_activeHuntedIndexBufferIndex = -1;
 static std::mutex g_indexBufferMutex;
+
+static std::map<uint32_t, uint32_t> g_vertexShaderDrawOccurrenceCounter;
+static std::mutex g_occurrenceMutex;
 
 /// <summary>
 /// Calculates a crc32 hash from the passed in shader bytecode. The hash is used to identity the shader in future runs.
@@ -188,6 +197,10 @@ static void onResetCommandList(command_list *commandList)
 	commandListData.boundIndexBufferOffset = 0;
 	commandListData.boundIndexBufferSize = 0;
 	commandListData.boundIndexSize = 0;
+	commandListData.boundVertexBufferHandle = 0;
+	commandListData.boundVertexBufferOffset = 0;
+	commandListData.boundVertexBufferSize = 0;
+	commandListData.boundVertexBufferStride = 0;
 }
 
 static void onBindIndexBuffer(command_list *commandList, resource buffer, uint64_t offset, uint32_t index_size)
@@ -208,6 +221,30 @@ static void onBindIndexBuffer(command_list *commandList, resource buffer, uint64
 	else
 	{
 		commandListData.boundIndexBufferSize = 0;
+	}
+}
+
+static void onBindVertexBuffers(command_list *commandList, uint32_t first, uint32_t count, const resource *buffers, const uint64_t *offsets, const uint32_t *strides)
+{
+	if (nullptr == commandList || nullptr == buffers)
+	{
+		return;
+	}
+	if (first == 0 && count > 0)
+	{
+		CommandListDataContainer &commandListData = commandList->get_private_data<CommandListDataContainer>();
+		commandListData.boundVertexBufferHandle = buffers[0].handle;
+		commandListData.boundVertexBufferOffset = offsets != nullptr ? offsets[0] : 0;
+		commandListData.boundVertexBufferStride = strides != nullptr ? strides[0] : 0;
+		if (buffers[0].handle != 0)
+		{
+			resource_desc desc = commandList->get_device()->get_resource_desc(buffers[0]);
+			commandListData.boundVertexBufferSize = static_cast<uint32_t>(desc.buffer.size);
+		}
+		else
+		{
+			commandListData.boundVertexBufferSize = 0;
+		}
 	}
 }
 
@@ -284,6 +321,12 @@ static void displayShaderManagerInfo(ShaderManager& toDisplay, const char* shade
 					ImGui::Text("Current selected index buffer: %d / %d (Size: %llu, Offset: %llu, Count: %u)", 
 								g_activeHuntedIndexBufferIndex + 1, colCount, 
 								filter.index_buffer_size, filter.index_buffer_offset, filter.index_count);
+					if (filter.vertex_buffer_size > 0)
+					{
+						ImGui::Text("  Vertex Buffer - Size: %llu, Offset: %llu, Stride: %u", 
+									filter.vertex_buffer_size, filter.vertex_buffer_offset, filter.vertex_buffer_stride);
+						ImGui::Text("  Occurrence Index: %u", filter.draw_occurrence_index);
+					}
 					
 					bool isMarked = false;
 					if (markIt != g_markedVertexIndexBuffers.end())
@@ -454,6 +497,34 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 	shaderHash = g_vertexShaderManager.getShaderHash(commandListData.activeVertexShaderPipeline);
 	if (shaderHash > 0)
 	{
+		uint32_t drawOccurrenceIndex = 0;
+		{
+			std::lock_guard<std::mutex> lock(g_occurrenceMutex);
+			drawOccurrenceIndex = g_vertexShaderDrawOccurrenceCounter[shaderHash]++;
+		}
+
+		if (isIndexed && g_activeCollectorFrameCounter > 0 && commandListData.boundIndexBufferHandle != 0)
+		{
+			IndexBufferFilter filter;
+			filter.index_buffer_size = commandListData.boundIndexBufferSize;
+			filter.index_buffer_offset = commandListData.boundIndexBufferOffset;
+			filter.index_size = commandListData.boundIndexSize;
+			filter.index_count = isIndirect ? 0 : index_count;
+			filter.first_index = isIndirect ? 0 : first_index;
+			filter.vertex_offset = isIndirect ? 0 : vertex_offset;
+			filter.vertex_buffer_size = commandListData.boundVertexBufferSize;
+			filter.vertex_buffer_offset = commandListData.boundVertexBufferOffset;
+			filter.vertex_buffer_stride = commandListData.boundVertexBufferStride;
+			filter.draw_occurrence_index = drawOccurrenceIndex;
+
+			std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+			auto& filters = g_collectedVertexIndexBuffers[shaderHash];
+			if (std::find(filters.begin(), filters.end(), filter) == filters.end())
+			{
+				filters.push_back(filter);
+			}
+		}
+
 		bool vsBlocked = false;
 		if (g_vertexShaderManager.isInHuntingMode())
 		{
@@ -475,15 +546,34 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 							commandListData.boundIndexBufferOffset == filter.index_buffer_offset &&
 							commandListData.boundIndexSize == filter.index_size)
 						{
+							bool match = false;
 							if (isIndirect || filter.index_count == 0)
 							{
-								vsBlocked = true;
+								match = true;
 							}
 							else if (index_count == filter.index_count &&
 									 first_index == filter.first_index &&
 									 vertex_offset == filter.vertex_offset)
 							{
-								vsBlocked = true;
+								match = true;
+							}
+
+							if (match)
+							{
+								if (filter.vertex_buffer_size > 0)
+								{
+									if (commandListData.boundVertexBufferSize == filter.vertex_buffer_size &&
+										commandListData.boundVertexBufferOffset == filter.vertex_buffer_offset &&
+										commandListData.boundVertexBufferStride == filter.vertex_buffer_stride &&
+										drawOccurrenceIndex == filter.draw_occurrence_index)
+									{
+										vsBlocked = true;
+									}
+								}
+								else
+								{
+									vsBlocked = true;
+								}
 							}
 						}
 					}
@@ -508,17 +598,36 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 								commandListData.boundIndexBufferOffset == filter.index_buffer_offset &&
 								commandListData.boundIndexSize == filter.index_size)
 							{
+								bool match = false;
 								if (isIndirect || filter.index_count == 0)
 								{
-									vsBlocked = true;
-									break;
+									match = true;
 								}
 								else if (index_count == filter.index_count &&
 										 first_index == filter.first_index &&
 										 vertex_offset == filter.vertex_offset)
 								{
-									vsBlocked = true;
-									break;
+									match = true;
+								}
+
+								if (match)
+								{
+									if (filter.vertex_buffer_size > 0)
+									{
+										if (commandListData.boundVertexBufferSize == filter.vertex_buffer_size &&
+											commandListData.boundVertexBufferOffset == filter.vertex_buffer_offset &&
+											commandListData.boundVertexBufferStride == filter.vertex_buffer_stride &&
+											drawOccurrenceIndex == filter.draw_occurrence_index)
+										{
+											vsBlocked = true;
+											break;
+										}
+									}
+									else
+									{
+										vsBlocked = true;
+										break;
+									}
 								}
 							}
 						}
@@ -537,7 +646,11 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 												commandListData.boundIndexSize, 
 												index_count, 
 												first_index, 
-												vertex_offset))
+												vertex_offset,
+												commandListData.boundVertexBufferSize,
+												commandListData.boundVertexBufferOffset,
+												commandListData.boundVertexBufferStride,
+												drawOccurrenceIndex))
 				{
 					vsBlocked = true;
 					break;
@@ -564,28 +677,6 @@ static bool onDraw(command_list* commandList, uint32_t vertex_count, uint32_t in
 
 static bool onDrawIndexed(command_list* commandList, uint32_t index_count, uint32_t instance_count, uint32_t first_index, int32_t vertex_offset, uint32_t first_instance)
 {
-	if (g_activeCollectorFrameCounter > 0)
-	{
-		const CommandListDataContainer &commandListData = commandList->get_private_data<CommandListDataContainer>();
-		uint32_t vsHash = g_vertexShaderManager.getShaderHash(commandListData.activeVertexShaderPipeline);
-		if (vsHash > 0 && commandListData.boundIndexBufferHandle != 0)
-		{
-			IndexBufferFilter filter;
-			filter.index_buffer_size = commandListData.boundIndexBufferSize;
-			filter.index_buffer_offset = commandListData.boundIndexBufferOffset;
-			filter.index_size = commandListData.boundIndexSize;
-			filter.index_count = index_count;
-			filter.first_index = first_index;
-			filter.vertex_offset = vertex_offset;
-
-			std::lock_guard<std::mutex> lock(g_indexBufferMutex);
-			auto& filters = g_collectedVertexIndexBuffers[vsHash];
-			if (std::find(filters.begin(), filters.end(), filter) == filters.end())
-			{
-				filters.push_back(filter);
-			}
-		}
-	}
 	return blockDrawCallForCommandList(commandList, true, index_count, first_index, vertex_offset, false);
 }
 
@@ -593,28 +684,6 @@ static bool onDrawOrDispatchIndirect(command_list* commandList, indirect_command
 {
 	if (type == indirect_command::draw_indexed)
 	{
-		if (g_activeCollectorFrameCounter > 0)
-		{
-			const CommandListDataContainer &commandListData = commandList->get_private_data<CommandListDataContainer>();
-			uint32_t vsHash = g_vertexShaderManager.getShaderHash(commandListData.activeVertexShaderPipeline);
-			if (vsHash > 0 && commandListData.boundIndexBufferHandle != 0)
-			{
-				IndexBufferFilter filter;
-				filter.index_buffer_size = commandListData.boundIndexBufferSize;
-				filter.index_buffer_offset = commandListData.boundIndexBufferOffset;
-				filter.index_size = commandListData.boundIndexSize;
-				filter.index_count = 0; // Wildcard
-				filter.first_index = 0;
-				filter.vertex_offset = 0;
-
-				std::lock_guard<std::mutex> lock(g_indexBufferMutex);
-				auto& filters = g_collectedVertexIndexBuffers[vsHash];
-				if (std::find(filters.begin(), filters.end(), filter) == filters.end())
-				{
-					filters.push_back(filter);
-				}
-			}
-		}
 		return blockDrawCallForCommandList(commandList, true, 0, 0, 0, true);
 	}
 	
@@ -631,6 +700,11 @@ static bool onDrawOrDispatchIndirect(command_list* commandList, indirect_command
 
 static void onReshadePresent(effect_runtime* runtime)
 {
+	{
+		std::lock_guard<std::mutex> lock(g_occurrenceMutex);
+		g_vertexShaderDrawOccurrenceCounter.clear();
+	}
+
 	if(g_activeCollectorFrameCounter>0)
 	{
 		--g_activeCollectorFrameCounter;
@@ -1122,6 +1196,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
 			reshade::register_event<reshade::addon_event::reshade_present>(onReshadePresent);
 			reshade::register_event<reshade::addon_event::bind_pipeline>(onBindPipeline);
 			reshade::register_event<reshade::addon_event::bind_index_buffer>(onBindIndexBuffer);
+			reshade::register_event<reshade::addon_event::bind_vertex_buffers>(onBindVertexBuffers);
 			reshade::register_event<reshade::addon_event::draw>(onDraw);
 			reshade::register_event<reshade::addon_event::draw_indexed>(onDrawIndexed);
 			reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(onDrawOrDispatchIndirect);
@@ -1136,6 +1211,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
 		reshade::unregister_event<reshade::addon_event::reshade_overlay>(onReshadeOverlay);
 		reshade::unregister_event<reshade::addon_event::bind_pipeline>(onBindPipeline);
 		reshade::unregister_event<reshade::addon_event::bind_index_buffer>(onBindIndexBuffer);
+		reshade::unregister_event<reshade::addon_event::bind_vertex_buffers>(onBindVertexBuffers);
 		reshade::unregister_event<reshade::addon_event::draw>(onDraw);
 		reshade::unregister_event<reshade::addon_event::draw_indexed>(onDrawIndexed);
 		reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(onDrawOrDispatchIndirect);
