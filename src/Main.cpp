@@ -354,6 +354,20 @@ static void displayShaderManagerStats(ShaderManager& toDisplay, const char* shad
 }
 
 
+static const char* deviceApiToString(reshade::api::device_api api)
+{
+	switch (api)
+	{
+		case reshade::api::device_api::d3d9:   return "Direct3D 9";
+		case reshade::api::device_api::d3d10:  return "Direct3D 10";
+		case reshade::api::device_api::d3d11:  return "Direct3D 11";
+		case reshade::api::device_api::d3d12:  return "Direct3D 12";
+		case reshade::api::device_api::opengl: return "OpenGL";
+		case reshade::api::device_api::vulkan: return "Vulkan";
+		default:                               return "Unknown";
+	}
+}
+
 static void onReshadeOverlay(reshade::api::effect_runtime *runtime)
 {
 	if(g_toggleGroupIdShaderEditing>=0)
@@ -375,7 +389,14 @@ static void onReshadeOverlay(reshade::api::effect_runtime *runtime)
 				break;
 			}
 		}
-		
+
+		// Display the active graphics API so the user can identify flickering causes per-API
+		const char* apiName = deviceApiToString(runtime->get_device()->get_api());
+		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.4f, 0.9f, 1.0f, 1.0f)); // cyan
+		ImGui::Text("Graphics API: %s", apiName);
+		ImGui::PopStyleColor();
+		ImGui::Separator();
+
 		displayShaderManagerStats(g_vertexShaderManager, "vertex");
 		displayShaderManagerStats(g_pixelShaderManager, "pixel");
 		displayShaderManagerStats(g_computeShaderManager, "compute");
