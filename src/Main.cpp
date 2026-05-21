@@ -88,6 +88,7 @@ static std::string g_iniFileName = "";
 static std::map<uint32_t, std::vector<IndexBufferFilter>> g_collectedVertexIndexBuffers;
 static std::map<uint32_t, std::vector<IndexBufferFilter>> g_markedVertexIndexBuffers;
 static int g_activeHuntedIndexBufferIndex = -1;
+static int g_filterLevel = 0;
 static std::mutex g_indexBufferMutex;
 
 /// <summary>
@@ -309,6 +310,27 @@ static void displayShaderManagerInfo(ShaderManager& toDisplay, const char* shade
 				auto markIt = g_markedVertexIndexBuffers.find(vsHash);
 				int markCount = (markIt != g_markedVertexIndexBuffers.end()) ? static_cast<int>(markIt->second.size()) : 0;
 				
+				ImGui::Text("Filter Mode: ");
+				ImGui::SameLine();
+				if (g_filterLevel == 0)
+				{
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.4f, 0.8f, 1.0f, 1.0f));
+					ImGui::Text("Vertex (Numpad 0 to drill down)");
+					ImGui::PopStyleColor();
+				}
+				else if (g_filterLevel == 1)
+				{
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.4f, 1.0f, 0.4f, 1.0f));
+					ImGui::Text("Index Stable (geometric parameters only)");
+					ImGui::PopStyleColor();
+				}
+				else if (g_filterLevel == 2)
+				{
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
+					ImGui::Text("Index Precise (geometric + resource handles)");
+					ImGui::PopStyleColor();
+				}
+
 				ImGui::Text("Index buffer hunting: %d collected, %d marked.", colCount, markCount);
 				if (g_activeHuntedIndexBufferIndex == -1)
 				{
@@ -530,6 +552,7 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 			filter.vertex_buffer_size = commandListData.boundVertexBufferSize;
 			filter.vertex_buffer_offset = commandListData.boundVertexBufferOffset;
 			filter.vertex_buffer_stride = commandListData.boundVertexBufferStride;
+			filter.filter_level = static_cast<uint8_t>(g_filterLevel == 0 ? 2 : g_filterLevel);
 
 			std::lock_guard<std::mutex> lock(g_indexBufferMutex);
 			auto& filters = g_collectedVertexIndexBuffers[shaderHash];
@@ -544,7 +567,7 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 		{
 			if (g_vertexShaderManager.getActiveHuntedShaderHash() == shaderHash)
 			{
-				if (g_activeHuntedIndexBufferIndex == -1)
+				if (g_filterLevel == 0 || g_activeHuntedIndexBufferIndex == -1)
 				{
 					vsBlocked = true;
 				}
@@ -555,72 +578,29 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 					if (it != g_collectedVertexIndexBuffers.end() && g_activeHuntedIndexBufferIndex < (int)it->second.size())
 					{
 						const auto& filter = it->second[g_activeHuntedIndexBufferIndex];
-						// Match on resource handle (primary) with size as fallback
-						bool ibMatch = (filter.index_buffer_handle != 0)
-							? (commandListData.boundIndexBufferHandle == filter.index_buffer_handle)
-							: (commandListData.boundIndexBufferSize == filter.index_buffer_size);
-
-						if (isIndexed &&
-							ibMatch &&
-							commandListData.boundIndexBufferOffset == filter.index_buffer_offset &&
-							commandListData.boundIndexSize == filter.index_size)
+						if (g_filterLevel == 1)
 						{
-							bool match = false;
-							if (isIndirect || filter.index_count == 0)
+							// Stable geometric match
+							if (isIndexed &&
+								filter.index_count == index_count &&
+								filter.first_index == first_index &&
+								filter.vertex_offset == vertex_offset &&
+								filter.index_size == commandListData.boundIndexSize &&
+								filter.vertex_buffer_stride == commandListData.boundVertexBufferStride &&
+								filter.vertex_buffer_offset == commandListData.boundVertexBufferOffset)
 							{
-								match = true;
-							}
-							else if (index_count == filter.index_count &&
-									 first_index == filter.first_index &&
-									 vertex_offset == filter.vertex_offset)
-							{
-								match = true;
-							}
-
-							if (match)
-							{
-								if (filter.vertex_buffer_handle != 0 || filter.vertex_buffer_size != 0)
-								{
-									bool vbMatch = (filter.vertex_buffer_handle != 0)
-										? (commandListData.boundVertexBufferHandle == filter.vertex_buffer_handle)
-										: (commandListData.boundVertexBufferSize == filter.vertex_buffer_size);
-
-									if (vbMatch &&
-										commandListData.boundVertexBufferOffset == filter.vertex_buffer_offset &&
-										commandListData.boundVertexBufferStride == filter.vertex_buffer_stride)
-									{
-										vsBlocked = true;
-									}
-								}
-								else
-								{
-									vsBlocked = true;
-								}
+								vsBlocked = true;
 							}
 						}
-					}
-				}
-			}
-			
-			if (!vsBlocked && g_vertexShaderManager.isHuntedShaderMarked() && g_vertexShaderManager.getMarkedShaderHashes().count(shaderHash))
-			{
-				std::lock_guard<std::mutex> lock(g_indexBufferMutex);
-				auto it = g_markedVertexIndexBuffers.find(shaderHash);
-				if (it == g_markedVertexIndexBuffers.end() || it->second.empty())
-				{
-					vsBlocked = true;
-				}
-				else
-				{
-					if (isIndexed)
-					{
-						for (const auto& filter : it->second)
+						else if (g_filterLevel == 2)
 						{
+							// Precise match (level 2) — handle-first with size fallback
 							bool ibMatch = (filter.index_buffer_handle != 0)
 								? (commandListData.boundIndexBufferHandle == filter.index_buffer_handle)
 								: (commandListData.boundIndexBufferSize == filter.index_buffer_size);
 
-							if (ibMatch &&
+							if (isIndexed &&
+								ibMatch &&
 								commandListData.boundIndexBufferOffset == filter.index_buffer_offset &&
 								commandListData.boundIndexSize == filter.index_size)
 							{
@@ -649,13 +629,96 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 											commandListData.boundVertexBufferStride == filter.vertex_buffer_stride)
 										{
 											vsBlocked = true;
-											break;
 										}
 									}
 									else
 									{
 										vsBlocked = true;
-										break;
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			
+			if (!vsBlocked && g_vertexShaderManager.isHuntedShaderMarked() && g_vertexShaderManager.getMarkedShaderHashes().count(shaderHash))
+			{
+				std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+				auto it = g_markedVertexIndexBuffers.find(shaderHash);
+				if (it == g_markedVertexIndexBuffers.end() || it->second.empty())
+				{
+					vsBlocked = true;
+				}
+				else
+				{
+					if (isIndexed)
+					{
+						for (const auto& filter : it->second)
+						{
+							if (filter.filter_level == 0)
+							{
+								vsBlocked = true;
+								break;
+							}
+							else if (filter.filter_level == 1)
+							{
+								// Stable geometric match
+								if (filter.index_count == index_count &&
+									filter.first_index == first_index &&
+									filter.vertex_offset == vertex_offset &&
+									filter.index_size == commandListData.boundIndexSize &&
+									filter.vertex_buffer_stride == commandListData.boundVertexBufferStride &&
+									filter.vertex_buffer_offset == commandListData.boundVertexBufferOffset)
+								{
+									vsBlocked = true;
+									break;
+								}
+							}
+							else
+							{
+								// Precise match (level 2) — handle-first with size fallback
+								bool ibMatch = (filter.index_buffer_handle != 0)
+									? (commandListData.boundIndexBufferHandle == filter.index_buffer_handle)
+									: (commandListData.boundIndexBufferSize == filter.index_buffer_size);
+
+								if (ibMatch &&
+									commandListData.boundIndexBufferOffset == filter.index_buffer_offset &&
+									commandListData.boundIndexSize == filter.index_size)
+								{
+									bool match = false;
+									if (isIndirect || filter.index_count == 0)
+									{
+										match = true;
+									}
+									else if (index_count == filter.index_count &&
+											 first_index == filter.first_index &&
+											 vertex_offset == filter.vertex_offset)
+									{
+										match = true;
+									}
+
+									if (match)
+									{
+										if (filter.vertex_buffer_handle != 0 || filter.vertex_buffer_size != 0)
+										{
+											bool vbMatch = (filter.vertex_buffer_handle != 0)
+												? (commandListData.boundVertexBufferHandle == filter.vertex_buffer_handle)
+												: (commandListData.boundVertexBufferSize == filter.vertex_buffer_size);
+
+											if (vbMatch &&
+												commandListData.boundVertexBufferOffset == filter.vertex_buffer_offset &&
+												commandListData.boundVertexBufferStride == filter.vertex_buffer_stride)
+											{
+												vsBlocked = true;
+												break;
+											}
+										}
+										else
+										{
+											vsBlocked = true;
+											break;
+										}
 									}
 								}
 							}
@@ -776,7 +839,7 @@ static void onReshadePresent(effect_runtime* runtime)
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD4))
 	{
-		if (runtime->is_key_down(VK_SHIFT) || runtime->is_key_down(VK_MENU))
+		if (g_filterLevel > 0)
 		{
 			uint32_t activeVS = g_vertexShaderManager.getActiveHuntedShaderHash();
 			if (activeVS > 0)
@@ -804,12 +867,13 @@ static void onReshadePresent(effect_runtime* runtime)
 		else
 		{
 			g_vertexShaderManager.huntPreviousShader(runtime->is_key_down(VK_CONTROL));
+			g_filterLevel = 0;
 			g_activeHuntedIndexBufferIndex = -1;
 		}
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD5))
 	{
-		if (runtime->is_key_down(VK_SHIFT) || runtime->is_key_down(VK_MENU))
+		if (g_filterLevel > 0)
 		{
 			uint32_t activeVS = g_vertexShaderManager.getActiveHuntedShaderHash();
 			if (activeVS > 0)
@@ -837,12 +901,13 @@ static void onReshadePresent(effect_runtime* runtime)
 		else
 		{
 			g_vertexShaderManager.huntNextShader(runtime->is_key_down(VK_CONTROL));
+			g_filterLevel = 0;
 			g_activeHuntedIndexBufferIndex = -1;
 		}
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD6))
 	{
-		if (runtime->is_key_down(VK_SHIFT) || runtime->is_key_down(VK_MENU))
+		if (g_filterLevel > 0)
 		{
 			uint32_t activeVS = g_vertexShaderManager.getActiveHuntedShaderHash();
 			if (activeVS > 0 && g_activeHuntedIndexBufferIndex >= 0)
@@ -851,7 +916,8 @@ static void onReshadePresent(effect_runtime* runtime)
 				auto it = g_collectedVertexIndexBuffers.find(activeVS);
 				if (it != g_collectedVertexIndexBuffers.end() && g_activeHuntedIndexBufferIndex < it->second.size())
 				{
-					const auto& filter = it->second[g_activeHuntedIndexBufferIndex];
+					auto filter = it->second[g_activeHuntedIndexBufferIndex];
+					filter.filter_level = static_cast<uint8_t>(g_filterLevel);
 					auto& marked = g_markedVertexIndexBuffers[activeVS];
 					auto findIt = std::find(marked.begin(), marked.end(), filter);
 					if (findIt != marked.end())
@@ -873,6 +939,48 @@ static void onReshadePresent(effect_runtime* runtime)
 		else
 		{
 			g_vertexShaderManager.toggleMarkOnHuntedShader();
+		}
+	}
+	if(runtime->is_key_pressed(VK_NUMPAD0))
+	{
+		if (runtime->is_key_down(VK_MENU)) // Alt + Numpad 0: cycle backward
+		{
+			g_filterLevel--;
+			if (g_filterLevel < 0)
+			{
+				g_filterLevel = 2;
+			}
+			if (g_filterLevel == 0)
+			{
+				g_activeHuntedIndexBufferIndex = -1;
+			}
+		}
+		else // Numpad 0: cycle forward
+		{
+			g_filterLevel++;
+			if (g_filterLevel > 2)
+			{
+				g_filterLevel = 0;
+			}
+			
+			if (g_filterLevel == 0)
+			{
+				g_activeHuntedIndexBufferIndex = -1;
+			}
+			else if (g_filterLevel == 1)
+			{
+				// auto-start collection if no index buffers collected yet
+				uint32_t activeVS = g_vertexShaderManager.getActiveHuntedShaderHash();
+				if (activeVS > 0)
+				{
+					std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+					if (g_collectedVertexIndexBuffers.find(activeVS) == g_collectedVertexIndexBuffers.end() ||
+					    g_collectedVertexIndexBuffers[activeVS].empty())
+					{
+						g_activeCollectorFrameCounter = g_startValueFramecountCollectionPhase;
+					}
+				}
+			}
 		}
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD7))
@@ -939,6 +1047,7 @@ void endShaderEditing(bool acceptCollectedShaderHashes, ToggleGroup& groupEditin
 		g_computeShaderManager.stopHuntingMode();
 	}
 	g_toggleGroupIdShaderEditing = -1;
+	g_filterLevel = 0;
 	
 	{
 		std::lock_guard<std::mutex> lock(g_indexBufferMutex);
@@ -964,6 +1073,7 @@ void startShaderEditing(ToggleGroup& groupEditing)
 		endShaderEditing(false, groupEditing);
 	}
 	g_toggleGroupIdShaderEditing = groupEditing.getId();
+	g_filterLevel = 0;
 	g_activeCollectorFrameCounter = g_startValueFramecountCollectionPhase;
 	g_pixelShaderManager.startHuntingMode(groupEditing.getPixelShaderHashes());
 	g_vertexShaderManager.startHuntingMode(groupEditing.getVertexShaderHashes());
@@ -1011,11 +1121,12 @@ static void displaySettings(reshade::api::effect_runtime* runtime)
 		ImGui::TextUnformatted("* Numpad 1 and Numpad 2: previous/next pixel shader");
 		ImGui::TextUnformatted("* Ctrl + Numpad 1 and Ctrl + Numpad 2: previous/next marked pixel shader in the group");
 		ImGui::TextUnformatted("* Numpad 3: mark/unmark the current pixel shader as being part of the group");
-		ImGui::TextUnformatted("* Numpad 4 and Numpad 5: previous/next vertex shader");
+		ImGui::TextUnformatted("* Numpad 4 and Numpad 5: previous/next vertex shader (in Vertex mode)");
 		ImGui::TextUnformatted("* Ctrl + Numpad 4 and Ctrl + Numpad 5: previous/next marked vertex shader in the group");
-		ImGui::TextUnformatted("* Numpad 6: mark/unmark the current vertex shader as being part of the group");
-		ImGui::TextUnformatted("* Alt + Numpad 4 / 5 (or Shift + Numpad 4 / 5): previous/next index buffer in the active vertex shader (Alt is recommended to avoid Windows NumLock conflicts)");
-		ImGui::TextUnformatted("* Alt + Numpad 6 (or Shift + Numpad 6): mark/unmark the current index buffer");
+		ImGui::TextUnformatted("* Numpad 6: mark/unmark the current vertex shader as being part of the group (in Vertex mode)");
+		ImGui::TextUnformatted("* Numpad 0: cycle filter mode forward (Vertex -> Index Stable -> Index Precise)");
+		ImGui::TextUnformatted("* Alt + Numpad 0: cycle filter mode backward");
+		ImGui::TextUnformatted("* In Index filter modes, Numpad 4/5 cycles index buffers, and Numpad 6 marks the selected index buffer");
 		ImGui::TextUnformatted("* Numpad 7 and Numpad 8: previous/next compute shader");
 		ImGui::TextUnformatted("* Ctrl + Numpad 7 and Ctrl + Numpad 8: previous/next marked compute shader in the group");
 		ImGui::TextUnformatted("* Numpad 9: mark/unmark the current compute shader as being part of the group");

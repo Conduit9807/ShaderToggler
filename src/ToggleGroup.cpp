@@ -103,71 +103,69 @@ namespace ShaderToggler
 	                                       uint64_t vertexBufferHandle, uint64_t vertexBufferSize, uint64_t vertexBufferOffset, uint32_t vertexBufferStride)
 	{
 		if (!_isActive || _vertexShaderHashes.count(shaderHash) == 0)
-		{
 			return false;
-		}
 
 		auto it = _vertexShaderIndexBufferFilters.find(shaderHash);
 		if (it == _vertexShaderIndexBufferFilters.end() || it->second.empty())
-		{
-			// No index buffer filters, so the entire vertex shader is blocked
-			return true;
-		}
+			return true; // No IB filters — block entire vertex shader
 
-		// There are index buffer filters, so we only block if the draw call parameters match one of them
 		if (!isIndexed)
-		{
 			return false;
-		}
 
 		for (const auto& filter : it->second)
 		{
-			// Primary key: resource handle (stable, camera-invariant) + binding offset + index format
-			// Fall back to size comparison when handle is 0 (e.g. loaded from old ini)
-			bool ibMatch = (filter.index_buffer_handle != 0)
-				? (filter.index_buffer_handle == indexBufferHandle)
-				: (filter.index_buffer_size == indexBufferSize);
-
-			if (ibMatch &&
-				filter.index_buffer_offset == indexBufferOffset &&
-				filter.index_size == indexSize)
+			if (filter.filter_level == 1)
 			{
-				bool match = false;
-				if (filter.index_count == 0 || indexCount == 0)
+				// Stable geometric match — no handles, buffer-allocation-invariant
+				if (filter.index_count == indexCount &&
+					filter.first_index == firstIndex &&
+					filter.vertex_offset == vertexOffset &&
+					filter.index_size == indexSize &&
+					filter.vertex_buffer_stride == vertexBufferStride &&
+					filter.vertex_buffer_offset == vertexBufferOffset)
 				{
-					match = true;
+					return true;
 				}
-				else if (filter.index_count == indexCount &&
-						 filter.first_index == firstIndex &&
-						 filter.vertex_offset == vertexOffset)
-				{
-					match = true;
-				}
+			}
+			else
+			{
+				// Precise match (level 2) — handle-first with size fallback for old ini entries
+				bool ibMatch = (filter.index_buffer_handle != 0)
+					? (filter.index_buffer_handle == indexBufferHandle)
+					: (filter.index_buffer_size == indexBufferSize);
 
-				if (match)
+				if (ibMatch &&
+					filter.index_buffer_offset == indexBufferOffset &&
+					filter.index_size == indexSize)
 				{
-					// If the filter has a vertex buffer handle, also match on that
-					if (filter.vertex_buffer_handle != 0 || filter.vertex_buffer_size != 0)
+					bool match = false;
+					if (filter.index_count == 0 || indexCount == 0)
+						match = true;
+					else if (filter.index_count == indexCount &&
+							 filter.first_index == firstIndex &&
+							 filter.vertex_offset == vertexOffset)
+						match = true;
+
+					if (match)
 					{
-						bool vbMatch = (filter.vertex_buffer_handle != 0)
-							? (filter.vertex_buffer_handle == vertexBufferHandle)
-							: (filter.vertex_buffer_size == vertexBufferSize);
-
-						if (vbMatch &&
-							filter.vertex_buffer_offset == vertexBufferOffset &&
-							filter.vertex_buffer_stride == vertexBufferStride)
+						if (filter.vertex_buffer_handle != 0 || filter.vertex_buffer_size != 0)
+						{
+							bool vbMatch = (filter.vertex_buffer_handle != 0)
+								? (filter.vertex_buffer_handle == vertexBufferHandle)
+								: (filter.vertex_buffer_size == vertexBufferSize);
+							if (vbMatch &&
+								filter.vertex_buffer_offset == vertexBufferOffset &&
+								filter.vertex_buffer_stride == vertexBufferStride)
+								return true;
+						}
+						else
 						{
 							return true;
 						}
 					}
-					else
-					{
-						return true;
-					}
 				}
 			}
 		}
-
 		return false;
 	}
 
@@ -229,6 +227,7 @@ namespace ShaderToggler
 					iniFile.SetValue(keyPrefix + "VertexBufferSize", std::to_string(filter.vertex_buffer_size), "", vertexHashesCategory);
 					iniFile.SetValue(keyPrefix + "VertexBufferOffset", std::to_string(filter.vertex_buffer_offset), "", vertexHashesCategory);
 					iniFile.SetUInt(keyPrefix + "VertexBufferStride", filter.vertex_buffer_stride, "", vertexHashesCategory);
+					iniFile.SetUInt(keyPrefix + "FilterLevel", filter.filter_level, "", vertexHashesCategory);
 					filterIndex++;
 				}
 			}
@@ -343,6 +342,9 @@ namespace ShaderToggler
 						uint32_t vstride = iniFile.GetUInt(keyPrefix + "VertexBufferStride", vertexHashesCategory);
 						filter.vertex_buffer_stride = (vstride == UINT_MAX) ? 0 : vstride;
 						// DrawOccurrenceIndex is intentionally not loaded — replaced by resource handles
+
+						uint32_t flevel = iniFile.GetUInt(keyPrefix + "FilterLevel", vertexHashesCategory);
+						filter.filter_level = (flevel == UINT_MAX || flevel > 2) ? 2 : static_cast<uint8_t>(flevel);
 						
 						filters.push_back(filter);
 					}

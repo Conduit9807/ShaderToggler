@@ -57,8 +57,28 @@ namespace ShaderToggler
 		uint64_t vertex_buffer_offset = 0;
 		uint32_t vertex_buffer_stride = 0;
 
+		/// <summary>
+		/// Determines which criteria are used when matching this filter against live draw calls.
+		/// 0 = Vertex Only  (entire vertex shader blocked, this filter is unused)
+		/// 1 = Index Stable (geometric params only — first_index, index_count, vertex_offset, index_size, vb_stride, vb_offset)
+		/// 2 = Index Precise (stable params + resource handles — maximum precision, may not match transient buffers)
+		/// </summary>
+		uint8_t filter_level = 2;
+
 		bool operator==(const IndexBufferFilter& other) const
 		{
+			if (filter_level != other.filter_level) return false;
+			if (filter_level == 1)
+			{
+				// Stable geometric match: handles intentionally excluded
+				return index_count == other.index_count &&
+				       first_index == other.first_index &&
+				       vertex_offset == other.vertex_offset &&
+				       index_size == other.index_size &&
+				       vertex_buffer_stride == other.vertex_buffer_stride &&
+				       vertex_buffer_offset == other.vertex_buffer_offset;
+			}
+			// Precise match (level 2): include resource handles
 			return index_buffer_handle == other.index_buffer_handle &&
 			       index_buffer_offset == other.index_buffer_offset &&
 			       index_size == other.index_size &&
