@@ -89,6 +89,8 @@ static std::map<uint32_t, std::vector<IndexBufferFilter>> g_collectedVertexIndex
 static std::map<uint32_t, std::vector<IndexBufferFilter>> g_markedVertexIndexBuffers;
 static int g_activeHuntedIndexBufferIndex = -1;
 static int g_hoveredHuntedIndexBufferIndex = -2;
+static bool g_overlayMouseInside = false;
+static bool g_editingGroupIsActive = false; // true when the editing group's toggle is ON (shaders are currently hidden by the group key)
 static int g_filterLevel = 0;
 static int g_selectedShaderTab = 0; // 0 = Vertex, 1 = Pixel, 2 = Compute
 static bool g_forceSelectTab = false;
@@ -328,7 +330,7 @@ static void displayShaderManagerInfo(ShaderManager& toDisplay, const char* shade
 					if (selection_changed) last_compute_index = current_index;
 				}
 
-				ImGui::Text("Active Shader Hashes (Left-Click to Select, Middle-Click to Mark, Hover to Preview):");
+				ImGui::Text("Active Shader Hashes (Left-Click to Select, Middle-Click to Mark):");
 				char child_id[64];
 				sprintf_s(child_id, "##scroll_%s", shaderType);
 				float avail_y = ImGui::GetContentRegionAvail().y;
@@ -458,7 +460,7 @@ static void displayShaderManagerInfo(ShaderManager& toDisplay, const char* shade
 							last_ib_index = current_ib_index;
 						}
 
-						ImGui::Text("Active Index Buffers (Left-Click to Select, Middle-Click to Mark, Hover to Preview):");
+						ImGui::Text("Active Index Buffers (Left-Click to Select, Middle-Click to Mark):");
 
 						// Go Up button — returns to vertex shader level
 						ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.20f, 0.35f, 0.55f, 1.0f));
@@ -656,10 +658,26 @@ static const char* deviceApiToString(reshade::api::device_api api)
 
 static void onReshadeOverlay(reshade::api::effect_runtime *runtime)
 {
+	// Reset per-frame hover/overlay state. They will be re-set below if the overlay is open.
 	g_pixelShaderManager.setHoveredHuntedShaderHash(0);
 	g_vertexShaderManager.setHoveredHuntedShaderHash(0);
 	g_computeShaderManager.setHoveredHuntedShaderHash(0);
 	g_hoveredHuntedIndexBufferIndex = -2;
+	g_overlayMouseInside = false;
+	g_editingGroupIsActive = false;
+
+	// Cache the editing group's active (toggle) state so the draw-call thread can read it lock-free.
+	if (g_toggleGroupIdShaderEditing >= 0)
+	{
+		for (auto& group : g_toggleGroups)
+		{
+			if (group.getId() == g_toggleGroupIdShaderEditing)
+			{
+				g_editingGroupIsActive = group.isActive();
+				break;
+			}
+		}
+	}
 
 	if(g_toggleGroupIdShaderEditing>=0)
 	{
@@ -671,6 +689,8 @@ static void onReshadeOverlay(reshade::api::effect_runtime *runtime)
 			ImGui::End();
 			return;
 		}
+		// Track whether the mouse is inside the hunting overlay (including child windows / scrollable lists)
+		g_overlayMouseInside = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
 		string editingGroupName = "";
 		for(auto& group:g_toggleGroups)
 		{
@@ -874,131 +894,113 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 			uint32_t activeVS = g_vertexShaderManager.getActiveHuntedShaderHash();
 			uint32_t hoveredVS = g_vertexShaderManager.getHoveredHuntedShaderHash();
 
-			// 1. Hover Override Preview at Vertex Level (g_filterLevel == 0)
-			if (g_filterLevel == 0 && hoveredVS > 0)
+			// 1. Overlay-level preview: mouse inside the hunting overlay window.
+			//    The preview inverts the group's current toggle state so the scene always shows
+			//    the OPPOSITE of what the group is currently doing, letting you browse freely:
+			//      Group ON  (shaders hidden)  → show all marked in scene, except the hovered item (hidden).
+			//      Group OFF (shaders visible) → hide all marked in scene, except the hovered item (still hidden).
+			//    The hovered item is ALWAYS hidden regardless of group state so its effect is always previewable.
+			if (g_overlayMouseInside && g_filterLevel == 0)
 			{
-				if (shaderHash == hoveredVS)
+				// Hovered item is always hidden (preview its individual effect).
+				if (hoveredVS > 0 && shaderHash == hoveredVS)
 				{
-					// If the hovered vertex shader is marked, we want to SHOW it (vsBlocked = false).
-					// If it is unmarked, we want to HIDE it (vsBlocked = true).
-					bool isMarked = g_vertexShaderManager.getMarkedShaderHashes().count(hoveredVS) == 1;
-					vsBlocked = !isMarked;
+					vsBlocked = true;
+				}
+				else if (g_editingGroupIsActive)
+				{
+					// Group is ON → temporarily show all other marked shaders (invert group effect).
+					vsBlocked = false;
 				}
 				else
 				{
-					// All other vertex shaders render normally during hover preview
-					vsBlocked = false;
+					// Group is OFF → temporarily hide all other marked shaders (apply group effect for preview).
+					// Reuse the standard marked-shader check so only actually-marked shaders are hidden.
+					vsBlocked = g_vertexShaderManager.getMarkedShaderHashes().count(shaderHash) > 0;
 				}
 			}
-			// 2. Hover Override Preview at Index Buffer Level (g_filterLevel > 0)
-			else if (g_filterLevel > 0 && g_hoveredHuntedIndexBufferIndex != -2)
+			// 2. Overlay-level preview at Index Buffer level (g_filterLevel > 0)
+			else if (g_overlayMouseInside && g_filterLevel > 0)
 			{
 				if (shaderHash == activeVS)
 				{
-					if (g_hoveredHuntedIndexBufferIndex == -1) // Hovering over "All"
+					// Helper lambda: tests whether the current draw call matches a given IndexBufferFilter.
+					auto drawCallMatchesFilter = [&](const IndexBufferFilter& filter) -> bool
 					{
-						// If "All" is marked, we want to SHOW the entire vertex shader (vsBlocked = false).
-						// If unmarked, we HIDE it (vsBlocked = true).
-						std::lock_guard<std::mutex> lock(g_indexBufferMutex);
-						auto markIt = g_markedVertexIndexBuffers.find(shaderHash);
-						bool isAllMarked = g_vertexShaderManager.isHuntedShaderMarked() &&
-										   (markIt == g_markedVertexIndexBuffers.end() || markIt->second.empty());
-						vsBlocked = !isAllMarked;
+						if (g_filterLevel == 1)
+						{
+							return isIndexed &&
+								filter.index_count == index_count &&
+								filter.first_index == first_index &&
+								filter.vertex_offset == vertex_offset &&
+								filter.index_size == commandListData.boundIndexSize &&
+								filter.vertex_buffer_stride == commandListData.boundVertexBufferStride &&
+								filter.vertex_buffer_offset == commandListData.boundVertexBufferOffset;
+						}
+						if (g_filterLevel == 2)
+						{
+							bool ibMatch = (filter.index_buffer_handle != 0)
+								? (commandListData.boundIndexBufferHandle == filter.index_buffer_handle)
+								: (commandListData.boundIndexBufferSize == filter.index_buffer_size);
+							if (!isIndexed || !ibMatch ||
+								commandListData.boundIndexBufferOffset != filter.index_buffer_offset ||
+								commandListData.boundIndexSize != filter.index_size)
+								return false;
+							bool match = isIndirect || filter.index_count == 0 ||
+								(index_count == filter.index_count && first_index == filter.first_index && vertex_offset == filter.vertex_offset);
+							if (!match) return false;
+							if (filter.vertex_buffer_handle != 0 || filter.vertex_buffer_size != 0)
+							{
+								bool vbMatch = (filter.vertex_buffer_handle != 0)
+									? (commandListData.boundVertexBufferHandle == filter.vertex_buffer_handle)
+									: (commandListData.boundVertexBufferSize == filter.vertex_buffer_size);
+								return vbMatch &&
+									commandListData.boundVertexBufferOffset == filter.vertex_buffer_offset &&
+									commandListData.boundVertexBufferStride == filter.vertex_buffer_stride;
+							}
+							return true;
+						}
+						return false;
+					};
+
+					if (g_hoveredHuntedIndexBufferIndex == -2)
+					{
+						// No item hovered — respect group state for ALL draw calls of this VS.
+						vsBlocked = !g_editingGroupIsActive;
 					}
-					else // Hovering over a specific index buffer
+					else if (g_hoveredHuntedIndexBufferIndex == -1) // Hovering "All"
+					{
+						// Hovered item → always hidden.
+						vsBlocked = true;
+					}
+					else // Hovering a specific index buffer entry
 					{
 						std::lock_guard<std::mutex> lock(g_indexBufferMutex);
 						auto colIt = g_collectedVertexIndexBuffers.find(shaderHash);
 						if (colIt != g_collectedVertexIndexBuffers.end() && g_hoveredHuntedIndexBufferIndex < (int)colIt->second.size())
 						{
-							const auto& filter = colIt->second[g_hoveredHuntedIndexBufferIndex];
-							bool matches = false;
-							if (g_filterLevel == 1)
+							const auto& hoveredFilter = colIt->second[g_hoveredHuntedIndexBufferIndex];
+							bool isHoveredDraw = drawCallMatchesFilter(hoveredFilter);
+							if (isHoveredDraw)
 							{
-								// Stable geometric match
-								if (isIndexed &&
-									filter.index_count == index_count &&
-									filter.first_index == first_index &&
-									filter.vertex_offset == vertex_offset &&
-									filter.index_size == commandListData.boundIndexSize &&
-									filter.vertex_buffer_stride == commandListData.boundVertexBufferStride &&
-									filter.vertex_buffer_offset == commandListData.boundVertexBufferOffset)
-								{
-									matches = true;
-								}
+								// Hovered draw call → always hidden for preview.
+								vsBlocked = true;
 							}
-							else if (g_filterLevel == 2)
+							else
 							{
-								// Precise match
-								bool ibMatch = (filter.index_buffer_handle != 0)
-									? (commandListData.boundIndexBufferHandle == filter.index_buffer_handle)
-									: (commandListData.boundIndexBufferSize == filter.index_buffer_size);
-
-								if (isIndexed &&
-									ibMatch &&
-									commandListData.boundIndexBufferOffset == filter.index_buffer_offset &&
-									commandListData.boundIndexSize == filter.index_size)
-								{
-									bool match = false;
-									if (isIndirect || filter.index_count == 0)
-									{
-										match = true;
-									}
-									else if (index_count == filter.index_count &&
-											 first_index == filter.first_index &&
-											 vertex_offset == filter.vertex_offset)
-									{
-										match = true;
-									}
-
-									if (match)
-									{
-										if (filter.vertex_buffer_handle != 0 || filter.vertex_buffer_size != 0)
-										{
-											bool vbMatch = (filter.vertex_buffer_handle != 0)
-												? (commandListData.boundVertexBufferHandle == filter.vertex_buffer_handle)
-												: (commandListData.boundVertexBufferSize == filter.vertex_buffer_size);
-
-											if (vbMatch &&
-												commandListData.boundVertexBufferOffset == filter.vertex_buffer_offset &&
-												commandListData.boundVertexBufferStride == filter.vertex_buffer_stride)
-											{
-												matches = true;
-											}
-										}
-										else
-										{
-											matches = true;
-										}
-									}
-								}
+								// Non-hovered draw calls → respect group toggle state.
+								vsBlocked = !g_editingGroupIsActive;
 							}
-
-							if (matches)
-							{
-								// If the hovered index buffer filter is marked, SHOW it (vsBlocked = false).
-								// If unmarked, HIDE it (vsBlocked = true).
-								auto markIt = g_markedVertexIndexBuffers.find(shaderHash);
-								bool isFilterMarked = false;
-								if (markIt != g_markedVertexIndexBuffers.end())
-								{
-									isFilterMarked = std::find(markIt->second.begin(), markIt->second.end(), filter) != markIt->second.end();
-								}
-								vsBlocked = !isFilterMarked;
-							}
-							// If draw call doesn't match the hovered filter, leave it rendering normally.
-							// (vsBlocked stays false; standard marked-filter check handles its own blocking)
 						}
-						// No collected filters for this VS yet — render normally.
 					}
 				}
 				else
 				{
-					// Other vertex shaders render normally during hover preview
+					// Other vertex shaders render normally while inside the overlay.
 					vsBlocked = false;
 				}
 			}
-			// 3. Normal Hunting (no active hover preview)
+			// 3. Normal Hunting (mouse outside the overlay, or overlay not open)
 			else
 			{
 				// Standard hunting blocking logic
