@@ -41,6 +41,7 @@
 #include "ToggleGroup.h"
 #include <vector>
 #include <map>
+#include <unordered_map>
 #include <algorithm>
 #include <filesystem>
 #include <mutex>
@@ -67,6 +68,9 @@ struct __declspec(uuid("038B03AA-4C75-443B-A695-752D80797037")) CommandListDataC
 	uint64_t boundVertexBufferOffset;
 	uint32_t boundVertexBufferSize;
 	uint32_t boundVertexBufferStride;
+
+	// Per-command-list stable draw order occurrence tracking
+	std::unordered_map<uint32_t, uint32_t> vertexShaderDrawOccurrenceCounter;
 };
 
 #define FRAMECOUNT_COLLECTION_PHASE_DEFAULT 250;
@@ -88,9 +92,6 @@ static std::map<uint32_t, std::vector<IndexBufferFilter>> g_collectedVertexIndex
 static std::map<uint32_t, std::vector<IndexBufferFilter>> g_markedVertexIndexBuffers;
 static int g_activeHuntedIndexBufferIndex = -1;
 static std::mutex g_indexBufferMutex;
-
-static std::map<uint32_t, uint32_t> g_vertexShaderDrawOccurrenceCounter;
-static std::mutex g_occurrenceMutex;
 
 /// <summary>
 /// Calculates a crc32 hash from the passed in shader bytecode. The hash is used to identity the shader in future runs.
@@ -201,6 +202,7 @@ static void onResetCommandList(command_list *commandList)
 	commandListData.boundVertexBufferOffset = 0;
 	commandListData.boundVertexBufferSize = 0;
 	commandListData.boundVertexBufferStride = 0;
+	commandListData.vertexShaderDrawOccurrenceCounter.clear();
 }
 
 static void onBindIndexBuffer(command_list *commandList, resource buffer, uint64_t offset, uint32_t index_size)
@@ -486,7 +488,7 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 		return false;
 	}
 
-	const CommandListDataContainer &commandListData = commandList->get_private_data<CommandListDataContainer>();
+	CommandListDataContainer &commandListData = commandList->get_private_data<CommandListDataContainer>();
 	uint32_t shaderHash = g_pixelShaderManager.getShaderHash(commandListData.activePixelShaderPipeline);
 	bool blockCall = g_pixelShaderManager.isBlockedShader(shaderHash);
 	for(auto& group : g_toggleGroups)
@@ -497,11 +499,8 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 	shaderHash = g_vertexShaderManager.getShaderHash(commandListData.activeVertexShaderPipeline);
 	if (shaderHash > 0)
 	{
-		uint32_t drawOccurrenceIndex = 0;
-		{
-			std::lock_guard<std::mutex> lock(g_occurrenceMutex);
-			drawOccurrenceIndex = g_vertexShaderDrawOccurrenceCounter[shaderHash]++;
-		}
+		// Use per-command-list occurrence counter — deterministic, no mutex needed
+		uint32_t drawOccurrenceIndex = commandListData.vertexShaderDrawOccurrenceCounter[shaderHash]++;
 
 		if (isIndexed && g_activeCollectorFrameCounter > 0 && commandListData.boundIndexBufferHandle != 0)
 		{
@@ -700,10 +699,6 @@ static bool onDrawOrDispatchIndirect(command_list* commandList, indirect_command
 
 static void onReshadePresent(effect_runtime* runtime)
 {
-	{
-		std::lock_guard<std::mutex> lock(g_occurrenceMutex);
-		g_vertexShaderDrawOccurrenceCounter.clear();
-	}
 
 	if(g_activeCollectorFrameCounter>0)
 	{
