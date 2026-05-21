@@ -965,12 +965,27 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 
 					if (g_hoveredHuntedIndexBufferIndex == -2)
 					{
-						// No item hovered — respect group state for ALL draw calls of this VS.
-						vsBlocked = !g_editingGroupIsActive;
+						// No item hovered — respect group state, but ONLY for draw calls that
+						// match a marked IB filter. Unmarked draw calls always render normally.
+						std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+						auto markIt = g_markedVertexIndexBuffers.find(shaderHash);
+						if (markIt != g_markedVertexIndexBuffers.end() && !markIt->second.empty())
+						{
+							bool matchesMarked = false;
+							for (const auto& mf : markIt->second)
+							{
+								if (drawCallMatchesFilter(mf)) { matchesMarked = true; break; }
+							}
+							vsBlocked = matchesMarked ? !g_editingGroupIsActive : false;
+						}
+						else
+						{
+							vsBlocked = false;
+						}
 					}
 					else if (g_hoveredHuntedIndexBufferIndex == -1) // Hovering "All"
 					{
-						// Hovered item → always hidden.
+						// "All" means the entire VS is marked as blocked — always hide it.
 						vsBlocked = true;
 					}
 					else // Hovering a specific index buffer entry
@@ -980,16 +995,29 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 						if (colIt != g_collectedVertexIndexBuffers.end() && g_hoveredHuntedIndexBufferIndex < (int)colIt->second.size())
 						{
 							const auto& hoveredFilter = colIt->second[g_hoveredHuntedIndexBufferIndex];
-							bool isHoveredDraw = drawCallMatchesFilter(hoveredFilter);
-							if (isHoveredDraw)
+							if (drawCallMatchesFilter(hoveredFilter))
 							{
 								// Hovered draw call → always hidden for preview.
 								vsBlocked = true;
 							}
 							else
 							{
-								// Non-hovered draw calls → respect group toggle state.
-								vsBlocked = !g_editingGroupIsActive;
+								// Non-hovered draw call: only block if it matches a marked filter,
+								// and only then respect the group toggle state.
+								auto markIt = g_markedVertexIndexBuffers.find(shaderHash);
+								if (markIt != g_markedVertexIndexBuffers.end() && !markIt->second.empty())
+								{
+									bool matchesMarked = false;
+									for (const auto& mf : markIt->second)
+									{
+										if (drawCallMatchesFilter(mf)) { matchesMarked = true; break; }
+									}
+									vsBlocked = matchesMarked ? !g_editingGroupIsActive : false;
+								}
+								else
+								{
+									vsBlocked = false;
+								}
 							}
 						}
 					}
