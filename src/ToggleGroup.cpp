@@ -99,8 +99,8 @@ namespace ShaderToggler
 	}
 
 
-	bool ToggleGroup::isBlockedVertexShader(uint32_t shaderHash, bool isIndexed, uint64_t indexBufferSize, uint64_t indexBufferOffset, uint32_t indexSize, uint32_t indexCount, uint32_t firstIndex, int32_t vertexOffset,
-	                                       uint64_t vertexBufferSize, uint64_t vertexBufferOffset, uint32_t vertexBufferStride, uint32_t drawOccurrenceIndex)
+	bool ToggleGroup::isBlockedVertexShader(uint32_t shaderHash, bool isIndexed, uint64_t indexBufferHandle, uint64_t indexBufferSize, uint64_t indexBufferOffset, uint32_t indexSize, uint32_t indexCount, uint32_t firstIndex, int32_t vertexOffset,
+	                                       uint64_t vertexBufferHandle, uint64_t vertexBufferSize, uint64_t vertexBufferOffset, uint32_t vertexBufferStride)
 	{
 		if (!_isActive || _vertexShaderHashes.count(shaderHash) == 0)
 		{
@@ -122,7 +122,13 @@ namespace ShaderToggler
 
 		for (const auto& filter : it->second)
 		{
-			if (filter.index_buffer_size == indexBufferSize &&
+			// Primary key: resource handle (stable, camera-invariant) + binding offset + index format
+			// Fall back to size comparison when handle is 0 (e.g. loaded from old ini)
+			bool ibMatch = (filter.index_buffer_handle != 0)
+				? (filter.index_buffer_handle == indexBufferHandle)
+				: (filter.index_buffer_size == indexBufferSize);
+
+			if (ibMatch &&
 				filter.index_buffer_offset == indexBufferOffset &&
 				filter.index_size == indexSize)
 			{
@@ -140,13 +146,16 @@ namespace ShaderToggler
 
 				if (match)
 				{
-					// If the filter has vertex buffer size set, we must match the vertex buffer parameters and draw occurrence index.
-					if (filter.vertex_buffer_size > 0)
+					// If the filter has a vertex buffer handle, also match on that
+					if (filter.vertex_buffer_handle != 0 || filter.vertex_buffer_size != 0)
 					{
-						if (filter.vertex_buffer_size == vertexBufferSize &&
+						bool vbMatch = (filter.vertex_buffer_handle != 0)
+							? (filter.vertex_buffer_handle == vertexBufferHandle)
+							: (filter.vertex_buffer_size == vertexBufferSize);
+
+						if (vbMatch &&
 							filter.vertex_buffer_offset == vertexBufferOffset &&
-							filter.vertex_buffer_stride == vertexBufferStride &&
-							filter.draw_occurrence_index == drawOccurrenceIndex)
+							filter.vertex_buffer_stride == vertexBufferStride)
 						{
 							return true;
 						}
@@ -209,16 +218,17 @@ namespace ShaderToggler
 				for (const auto& filter : it->second)
 				{
 					std::string keyPrefix = "ShaderHash" + std::to_string(counter) + "_IndexBufferFilter" + std::to_string(filterIndex) + "_";
+					iniFile.SetValue(keyPrefix + "IndexBufferHandle", std::to_string(filter.index_buffer_handle), "", vertexHashesCategory);
 					iniFile.SetValue(keyPrefix + "BufferSize", std::to_string(filter.index_buffer_size), "", vertexHashesCategory);
 					iniFile.SetValue(keyPrefix + "BufferOffset", std::to_string(filter.index_buffer_offset), "", vertexHashesCategory);
 					iniFile.SetUInt(keyPrefix + "IndexSize", filter.index_size, "", vertexHashesCategory);
 					iniFile.SetUInt(keyPrefix + "IndexCount", filter.index_count, "", vertexHashesCategory);
 					iniFile.SetUInt(keyPrefix + "FirstIndex", filter.first_index, "", vertexHashesCategory);
 					iniFile.SetInt(keyPrefix + "VertexOffset", filter.vertex_offset, "", vertexHashesCategory);
+					iniFile.SetValue(keyPrefix + "VertexBufferHandle", std::to_string(filter.vertex_buffer_handle), "", vertexHashesCategory);
 					iniFile.SetValue(keyPrefix + "VertexBufferSize", std::to_string(filter.vertex_buffer_size), "", vertexHashesCategory);
 					iniFile.SetValue(keyPrefix + "VertexBufferOffset", std::to_string(filter.vertex_buffer_offset), "", vertexHashesCategory);
 					iniFile.SetUInt(keyPrefix + "VertexBufferStride", filter.vertex_buffer_stride, "", vertexHashesCategory);
-					iniFile.SetUInt(keyPrefix + "DrawOccurrenceIndex", filter.draw_occurrence_index, "", vertexHashesCategory);
 					filterIndex++;
 				}
 			}
@@ -310,10 +320,12 @@ namespace ShaderToggler
 					{
 						std::string keyPrefix = "ShaderHash" + std::to_string(i) + "_IndexBufferFilter" + std::to_string(filterIndex) + "_";
 						IndexBufferFilter filter;
-						
+					
+						std::string ibHandleStr = iniFile.GetValue(keyPrefix + "IndexBufferHandle", vertexHashesCategory);
 						std::string bufferSizeStr = iniFile.GetValue(keyPrefix + "BufferSize", vertexHashesCategory);
 						std::string bufferOffsetStr = iniFile.GetValue(keyPrefix + "BufferOffset", vertexHashesCategory);
 						
+						filter.index_buffer_handle = ibHandleStr.empty() ? 0 : std::stoull(ibHandleStr);
 						filter.index_buffer_size = bufferSizeStr.empty() ? 0 : std::stoull(bufferSizeStr);
 						filter.index_buffer_offset = bufferOffsetStr.empty() ? 0 : std::stoull(bufferOffsetStr);
 						filter.index_size = iniFile.GetUInt(keyPrefix + "IndexSize", vertexHashesCategory);
@@ -321,16 +333,16 @@ namespace ShaderToggler
 						filter.first_index = iniFile.GetUInt(keyPrefix + "FirstIndex", vertexHashesCategory);
 						filter.vertex_offset = iniFile.GetInt(keyPrefix + "VertexOffset", vertexHashesCategory);
 						
+						std::string vbHandleStr = iniFile.GetValue(keyPrefix + "VertexBufferHandle", vertexHashesCategory);
 						std::string vertexBufferSizeStr = iniFile.GetValue(keyPrefix + "VertexBufferSize", vertexHashesCategory);
 						std::string vertexBufferOffsetStr = iniFile.GetValue(keyPrefix + "VertexBufferOffset", vertexHashesCategory);
+						filter.vertex_buffer_handle = vbHandleStr.empty() ? 0 : std::stoull(vbHandleStr);
 						filter.vertex_buffer_size = vertexBufferSizeStr.empty() ? 0 : std::stoull(vertexBufferSizeStr);
 						filter.vertex_buffer_offset = vertexBufferOffsetStr.empty() ? 0 : std::stoull(vertexBufferOffsetStr);
 						
 						uint32_t vstride = iniFile.GetUInt(keyPrefix + "VertexBufferStride", vertexHashesCategory);
 						filter.vertex_buffer_stride = (vstride == UINT_MAX) ? 0 : vstride;
-						
-						uint32_t occurrence = iniFile.GetUInt(keyPrefix + "DrawOccurrenceIndex", vertexHashesCategory);
-						filter.draw_occurrence_index = (occurrence == UINT_MAX) ? 0 : occurrence;
+						// DrawOccurrenceIndex is intentionally not loaded — replaced by resource handles
 						
 						filters.push_back(filter);
 					}

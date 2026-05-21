@@ -50,24 +50,24 @@ namespace ShaderToggler
 		uint32_t first_index;
 		int32_t vertex_offset;
 
-		// New fields for disjoint mesh and instance tracking
+		// Resource handles — stable within a frame, camera-invariant, no occurrence ordering needed
+		uint64_t index_buffer_handle = 0;
+		uint64_t vertex_buffer_handle = 0;
 		uint64_t vertex_buffer_size = 0;
 		uint64_t vertex_buffer_offset = 0;
 		uint32_t vertex_buffer_stride = 0;
-		uint32_t draw_occurrence_index = 0;
 
 		bool operator==(const IndexBufferFilter& other) const
 		{
-			return index_buffer_size == other.index_buffer_size &&
+			return index_buffer_handle == other.index_buffer_handle &&
 			       index_buffer_offset == other.index_buffer_offset &&
 			       index_size == other.index_size &&
 			       index_count == other.index_count &&
 			       first_index == other.first_index &&
 			       vertex_offset == other.vertex_offset &&
-			       vertex_buffer_size == other.vertex_buffer_size &&
+			       vertex_buffer_handle == other.vertex_buffer_handle &&
 			       vertex_buffer_offset == other.vertex_buffer_offset &&
-			       vertex_buffer_stride == other.vertex_buffer_stride &&
-			       draw_occurrence_index == other.draw_occurrence_index;
+			       vertex_buffer_stride == other.vertex_buffer_stride;
 		}
 	};
 
@@ -98,8 +98,8 @@ namespace ShaderToggler
 		                          const std::unordered_set<uint32_t> computeShaderHashes,
 		                          const std::map<uint32_t, std::vector<IndexBufferFilter>>& vertexShaderIndexBufferFilters);
 		bool isBlockedPixelShader(uint32_t shaderHash);
-		bool isBlockedVertexShader(uint32_t shaderHash, bool isIndexed, uint64_t indexBufferSize, uint64_t indexBufferOffset, uint32_t indexSize, uint32_t indexCount, uint32_t firstIndex, int32_t vertexOffset,
-		                          uint64_t vertexBufferSize = 0, uint64_t vertexBufferOffset = 0, uint32_t vertexBufferStride = 0, uint32_t drawOccurrenceIndex = 0);
+		bool isBlockedVertexShader(uint32_t shaderHash, bool isIndexed, uint64_t indexBufferHandle, uint64_t indexBufferSize, uint64_t indexBufferOffset, uint32_t indexSize, uint32_t indexCount, uint32_t firstIndex, int32_t vertexOffset,
+		                          uint64_t vertexBufferHandle = 0, uint64_t vertexBufferSize = 0, uint64_t vertexBufferOffset = 0, uint32_t vertexBufferStride = 0);
 		bool isBlockedComputeShader(uint32_t shaderHash);
 		void clearHashes();
 
