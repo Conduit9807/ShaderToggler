@@ -88,7 +88,10 @@ static std::string g_iniFileName = "";
 static std::map<uint32_t, std::vector<IndexBufferFilter>> g_collectedVertexIndexBuffers;
 static std::map<uint32_t, std::vector<IndexBufferFilter>> g_markedVertexIndexBuffers;
 static int g_activeHuntedIndexBufferIndex = -1;
+static int g_hoveredHuntedIndexBufferIndex = -2;
 static int g_filterLevel = 0;
+static int g_selectedShaderTab = 0; // 0 = Vertex, 1 = Pixel, 2 = Compute
+static bool g_forceSelectTab = false;
 static std::mutex g_indexBufferMutex;
 
 /// <summary>
@@ -297,6 +300,117 @@ static void displayShaderManagerInfo(ShaderManager& toDisplay, const char* shade
 		{
 			displayIsPartOfToggleGroup();
 		}
+
+		if (strcmp(shaderType, "pixel") == 0 || strcmp(shaderType, "compute") == 0 || (strcmp(shaderType, "vertex") == 0 && g_filterLevel == 0))
+		{
+			auto hashes = toDisplay.getCollectedShaderHashes();
+			if (!hashes.empty())
+			{
+				static int last_pixel_index = -2;
+				static int last_vertex_index = -2;
+				static int last_compute_index = -2;
+
+				int current_index = toDisplay.getActiveHuntedShaderIndex();
+				bool selection_changed = false;
+				if (strcmp(shaderType, "pixel") == 0)
+				{
+					selection_changed = (current_index != last_pixel_index);
+					if (selection_changed) last_pixel_index = current_index;
+				}
+				else if (strcmp(shaderType, "vertex") == 0)
+				{
+					selection_changed = (current_index != last_vertex_index);
+					if (selection_changed) last_vertex_index = current_index;
+				}
+				else if (strcmp(shaderType, "compute") == 0)
+				{
+					selection_changed = (current_index != last_compute_index);
+					if (selection_changed) last_compute_index = current_index;
+				}
+
+				ImGui::Text("Active Shader Hashes (Left-Click to Select, Middle-Click to Mark, Hover to Preview):");
+				char child_id[64];
+				sprintf_s(child_id, "##scroll_%s", shaderType);
+				float avail_y = ImGui::GetContentRegionAvail().y;
+				float target_height = 150.0f;
+				if (strcmp(shaderType, "vertex") == 0)
+				{
+					// Leave room for Filter Mode text below the vertex list
+					target_height = avail_y - 80.0f;
+				}
+				else
+				{
+					// Fill remaining space for pixel/compute
+					target_height = avail_y - 10.0f;
+				}
+				if (target_height < 150.0f) target_height = 150.0f;
+
+				if (ImGui::BeginChild(child_id, ImVec2(0, target_height), true, ImGuiWindowFlags_HorizontalScrollbar))
+				{
+					for (int i = 0; i < (int)hashes.size(); i++)
+					{
+						uint32_t hash = hashes[i];
+						bool is_selected = (current_index == i);
+						bool is_marked = toDisplay.getMarkedShaderHashes().count(hash) == 1;
+
+						char label[128];
+						sprintf_s(label, "%s 0x%08X###shader_%d", is_marked ? "[X]" : "[ ]", hash, i);
+
+						if (is_marked)
+						{
+							ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.0f, 1.0f)); // yellow
+						}
+
+						if (ImGui::Selectable(label, is_selected, ImGuiSelectableFlags_AllowDoubleClick))
+						{
+							toDisplay.setActiveHuntedShaderIndex(i);
+							if (ImGui::IsMouseDoubleClicked(0) && strcmp(shaderType, "vertex") == 0)
+							{
+								// Double-click: drill down to index buffer list
+								g_filterLevel = 1;
+								g_activeHuntedIndexBufferIndex = -1;
+
+								uint32_t activeVS = toDisplay.getActiveHuntedShaderHash();
+								if (activeVS > 0)
+								{
+									std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+									if (g_collectedVertexIndexBuffers.find(activeVS) == g_collectedVertexIndexBuffers.end() ||
+										g_collectedVertexIndexBuffers[activeVS].empty())
+									{
+										g_activeCollectorFrameCounter = g_startValueFramecountCollectionPhase;
+									}
+								}
+							}
+						}
+						// Middle-click to toggle mark
+						if (ImGui::IsItemClicked(2))
+						{
+							toDisplay.toggleMarkOnShader(hash);
+						}
+
+						if (is_marked)
+						{
+							ImGui::PopStyleColor();
+						}
+
+						if (is_selected && selection_changed)
+						{
+							ImGui::SetScrollHereY();
+						}
+
+						if (ImGui::IsItemHovered())
+						{
+							toDisplay.setHoveredHuntedShaderHash(hash);
+						}
+					}
+					ImGui::EndChild();
+				}
+			}
+			else
+			{
+				ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), "No active %s shaders collected.", shaderType);
+			}
+		}
 		
 		if (strcmp(shaderType, "vertex") == 0)
 		{
@@ -331,34 +445,188 @@ static void displayShaderManagerInfo(ShaderManager& toDisplay, const char* shade
 					ImGui::PopStyleColor();
 				}
 
-				ImGui::Text("Index buffer hunting: %d collected, %d marked.", colCount, markCount);
-				if (g_activeHuntedIndexBufferIndex == -1)
+				if (g_filterLevel > 0)
 				{
-					ImGui::Text("Current selected index buffer: All (Entire Vertex Shader is hidden)");
+					ImGui::Text("Index buffer hunting: %d collected, %d marked.", colCount, markCount);
+					if (colCount > 0)
+					{
+						static int last_ib_index = -3;
+						int current_ib_index = g_activeHuntedIndexBufferIndex;
+						bool ib_changed = (current_ib_index != last_ib_index);
+						if (ib_changed)
+						{
+							last_ib_index = current_ib_index;
+						}
+
+						ImGui::Text("Active Index Buffers (Left-Click to Select, Middle-Click to Mark, Hover to Preview):");
+
+						// Go Up button — returns to vertex shader level
+						ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.20f, 0.35f, 0.55f, 1.0f));
+						ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.50f, 0.75f, 1.0f));
+						ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.15f, 0.28f, 0.45f, 1.0f));
+						if (ImGui::Button("\xE2\x86\x91 Go Up (Back to Vertex Shaders)", ImVec2(-1, 0)))
+						{
+							g_filterLevel = 0;
+							g_activeHuntedIndexBufferIndex = -1;
+						}
+						ImGui::PopStyleColor(3);
+						float avail_y = ImGui::GetContentRegionAvail().y;
+						float target_height = avail_y - 10.0f;
+						if (target_height < 150.0f) target_height = 150.0f;
+
+						if (ImGui::BeginChild("##scroll_ib", ImVec2(0, target_height), true, ImGuiWindowFlags_HorizontalScrollbar))
+						{
+							// All option
+							bool is_all_selected = (current_ib_index == -1);
+							bool is_all_marked = toDisplay.isHuntedShaderMarked() && 
+												 (markIt == g_markedVertexIndexBuffers.end() || markIt->second.empty());
+							
+							char all_label[256];
+							sprintf_s(all_label, "%s All (Entire Vertex Shader hidden)###all", is_all_marked ? "[X]" : "[ ]");
+							
+							if (is_all_marked)
+							{
+								ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.0f, 1.0f));
+							}
+							if (ImGui::Selectable(all_label, is_all_selected))
+							{
+								// Left-click: select only
+								g_activeHuntedIndexBufferIndex = -1;
+							}
+							// Middle-click: toggle mark on "All"
+							if (ImGui::IsItemClicked(2))
+							{
+								g_activeHuntedIndexBufferIndex = -1;
+								if (!toDisplay.isHuntedShaderMarked())
+								{
+									toDisplay.toggleMarkOnHuntedShader();
+								}
+								else if (!is_all_marked)
+								{
+									if (markIt != g_markedVertexIndexBuffers.end())
+									{
+										markIt->second.clear();
+									}
+								}
+								else
+								{
+									toDisplay.toggleMarkOnHuntedShader();
+								}
+							}
+							if (is_all_marked)
+							{
+								ImGui::PopStyleColor();
+							}
+							if (is_all_selected && ib_changed)
+							{
+								ImGui::SetScrollHereY();
+							}
+							if (ImGui::IsItemHovered())
+							{
+								g_hoveredHuntedIndexBufferIndex = -1;
+							}
+
+							// Individual index buffers
+							for (int i = 0; i < colCount; i++)
+							{
+								const auto& filter = colIt->second[i];
+								bool is_selected = (current_ib_index == i);
+								bool is_marked = false;
+								if (markIt != g_markedVertexIndexBuffers.end())
+								{
+									is_marked = std::find(markIt->second.begin(), markIt->second.end(), filter) != markIt->second.end();
+								}
+
+								char filter_label[256];
+								sprintf_s(filter_label, "%s IB %d: Size %llu, Offset %llu, Count %u###ib_%d",
+										  is_marked ? "[X]" : "[ ]",
+										  i + 1,
+										  filter.index_buffer_size,
+										  filter.index_buffer_offset,
+										  filter.index_count,
+										  i);
+
+								if (is_marked)
+								{
+									ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.0f, 1.0f));
+								}
+								if (ImGui::Selectable(filter_label, is_selected))
+								{
+									// Left-click: select only
+									g_activeHuntedIndexBufferIndex = i;
+								}
+								// Middle-click: toggle mark
+								if (ImGui::IsItemClicked(2))
+								{
+									g_activeHuntedIndexBufferIndex = i;
+									auto& marked = g_markedVertexIndexBuffers[vsHash];
+									auto findIt = std::find(marked.begin(), marked.end(), filter);
+									if (findIt != marked.end())
+									{
+										marked.erase(findIt);
+									}
+									else
+									{
+										marked.push_back(filter);
+									}
+									if (!toDisplay.isHuntedShaderMarked())
+									{
+										toDisplay.toggleMarkOnHuntedShader();
+									}
+								}
+								if (is_marked)
+								{
+									ImGui::PopStyleColor();
+								}
+								if (is_selected && ib_changed)
+								{
+									ImGui::SetScrollHereY();
+								}
+								if (ImGui::IsItemHovered())
+								{
+									g_hoveredHuntedIndexBufferIndex = i;
+								}
+							}
+							ImGui::EndChild();
+						}
+					}
+					else
+					{
+						ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), "No index buffers collected. Make sure the draw calls are running.");
+					}
 				}
-				else if (g_activeHuntedIndexBufferIndex < colCount)
+				else
 				{
-					const auto& filter = colIt->second[g_activeHuntedIndexBufferIndex];
-					ImGui::Text("Current selected index buffer: %d / %d (Size: %llu, Offset: %llu, Count: %u)", 
-								g_activeHuntedIndexBufferIndex + 1, colCount, 
-								filter.index_buffer_size, filter.index_buffer_offset, filter.index_count);
-					if (filter.vertex_buffer_handle != 0)
+					// display standard details when not in ib hunting
+					ImGui::Text("Index buffer hunting: %d collected, %d marked.", colCount, markCount);
+					if (g_activeHuntedIndexBufferIndex == -1)
 					{
-						ImGui::Text("  Vertex Buffer - Handle: 0x%llX, Offset: %llu, Stride: %u",
-									filter.vertex_buffer_handle, filter.vertex_buffer_offset, filter.vertex_buffer_stride);
+						ImGui::Text("Current selected index buffer: All (Entire Vertex Shader is hidden)");
 					}
-					
-					bool isMarked = false;
-					if (markIt != g_markedVertexIndexBuffers.end())
+					else if (g_activeHuntedIndexBufferIndex < colCount)
 					{
-						isMarked = std::find(markIt->second.begin(), markIt->second.end(), filter) != markIt->second.end();
-					}
-					if (isMarked)
-					{
-						ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.0f, 1.0f));
-						ImGui::SameLine();
-						ImGui::Text(" [Index buffer is marked]");
-						ImGui::PopStyleColor();
+						const auto& filter = colIt->second[g_activeHuntedIndexBufferIndex];
+						ImGui::Text("Current selected index buffer: %d / %d (Size: %llu, Offset: %llu, Count: %u)", 
+									g_activeHuntedIndexBufferIndex + 1, colCount, 
+									filter.index_buffer_size, filter.index_buffer_offset, filter.index_count);
+						if (filter.vertex_buffer_handle != 0)
+						{
+							ImGui::Text("  Vertex Buffer - Handle: 0x%llX, Offset: %llu, Stride: %u",
+										filter.vertex_buffer_handle, filter.vertex_buffer_offset, filter.vertex_buffer_stride);
+						}
+						
+						bool isMarked = false;
+						if (markIt != g_markedVertexIndexBuffers.end())
+						{
+							isMarked = std::find(markIt->second.begin(), markIt->second.end(), filter) != markIt->second.end();
+						}
+						if (isMarked)
+						{
+							ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.0f, 1.0f));
+							ImGui::SameLine();
+							ImGui::Text(" [Index buffer is marked]");
+							ImGui::PopStyleColor();
+						}
 					}
 				}
 			}
@@ -388,12 +656,17 @@ static const char* deviceApiToString(reshade::api::device_api api)
 
 static void onReshadeOverlay(reshade::api::effect_runtime *runtime)
 {
+	g_pixelShaderManager.setHoveredHuntedShaderHash(0);
+	g_vertexShaderManager.setHoveredHuntedShaderHash(0);
+	g_computeShaderManager.setHoveredHuntedShaderHash(0);
+	g_hoveredHuntedIndexBufferIndex = -2;
+
 	if(g_toggleGroupIdShaderEditing>=0)
 	{
 		ImGui::SetNextWindowBgAlpha(g_overlayOpacity);
-		ImGui::SetNextWindowPos(ImVec2(10, 10));
-		if (!ImGui::Begin("ShaderTogglerInfo", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoResize | 
-														ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings))
+		ImGui::SetNextWindowSize(ImVec2(450, 450), ImGuiCond_FirstUseEver);
+		ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
+		if (!ImGui::Begin("Shader Toggler - Hunting", nullptr, 0))
 		{
 			ImGui::End();
 			return;
@@ -430,9 +703,43 @@ static void onReshadeOverlay(reshade::api::effect_runtime *runtime)
 			{
 				ImGui::Text("Editing the shaders for group: %s", editingGroupName.c_str());
 			}
-			displayShaderManagerInfo(g_vertexShaderManager, "vertex");
-			displayShaderManagerInfo(g_pixelShaderManager, "pixel");
-			displayShaderManagerInfo(g_computeShaderManager, "compute");
+			
+			ImGuiTabBarFlags tab_bar_flags = ImGuiTabBarFlags_None;
+			if (ImGui::BeginTabBar("ShaderTogglerTabs", tab_bar_flags))
+			{
+				ImGuiTabItemFlags vsFlags = ImGuiTabItemFlags_None;
+				ImGuiTabItemFlags psFlags = ImGuiTabItemFlags_None;
+				ImGuiTabItemFlags csFlags = ImGuiTabItemFlags_None;
+
+				if (g_forceSelectTab)
+				{
+					if (g_selectedShaderTab == 0) vsFlags |= ImGuiTabItemFlags_SetSelected;
+					else if (g_selectedShaderTab == 1) psFlags |= ImGuiTabItemFlags_SetSelected;
+					else if (g_selectedShaderTab == 2) csFlags |= ImGuiTabItemFlags_SetSelected;
+					
+					g_forceSelectTab = false;
+				}
+
+				if (ImGui::BeginTabItem("Vertex Shaders", nullptr, vsFlags))
+				{
+					g_selectedShaderTab = 0;
+					displayShaderManagerInfo(g_vertexShaderManager, "vertex");
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Pixel Shaders", nullptr, psFlags))
+				{
+					g_selectedShaderTab = 1;
+					displayShaderManagerInfo(g_pixelShaderManager, "pixel");
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Compute Shaders", nullptr, csFlags))
+				{
+					g_selectedShaderTab = 2;
+					displayShaderManagerInfo(g_computeShaderManager, "compute");
+					ImGui::EndTabItem();
+				}
+				ImGui::EndTabBar();
+			}
 		}
 		ImGui::End();
 	}
@@ -561,128 +868,74 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 				filters.push_back(filter);
 			}
 		}
-
 		bool vsBlocked = false;
 		if (g_vertexShaderManager.isInHuntingMode())
 		{
-			if (g_vertexShaderManager.getActiveHuntedShaderHash() == shaderHash)
+			uint32_t activeVS = g_vertexShaderManager.getActiveHuntedShaderHash();
+			uint32_t hoveredVS = g_vertexShaderManager.getHoveredHuntedShaderHash();
+
+			// 1. Hover Override Preview at Vertex Level (g_filterLevel == 0)
+			if (g_filterLevel == 0 && hoveredVS > 0)
 			{
-				if (g_filterLevel == 0 || g_activeHuntedIndexBufferIndex == -1)
+				if (shaderHash == hoveredVS)
 				{
-					vsBlocked = true;
+					// If the hovered vertex shader is marked, we want to SHOW it (vsBlocked = false).
+					// If it is unmarked, we want to HIDE it (vsBlocked = true).
+					bool isMarked = g_vertexShaderManager.getMarkedShaderHashes().count(hoveredVS) == 1;
+					vsBlocked = !isMarked;
 				}
 				else
 				{
-					std::lock_guard<std::mutex> lock(g_indexBufferMutex);
-					auto it = g_collectedVertexIndexBuffers.find(shaderHash);
-					if (it != g_collectedVertexIndexBuffers.end() && g_activeHuntedIndexBufferIndex < (int)it->second.size())
-					{
-						const auto& filter = it->second[g_activeHuntedIndexBufferIndex];
-						if (g_filterLevel == 1)
-						{
-							// Stable geometric match
-							if (isIndexed &&
-								filter.index_count == index_count &&
-								filter.first_index == first_index &&
-								filter.vertex_offset == vertex_offset &&
-								filter.index_size == commandListData.boundIndexSize &&
-								filter.vertex_buffer_stride == commandListData.boundVertexBufferStride &&
-								filter.vertex_buffer_offset == commandListData.boundVertexBufferOffset)
-							{
-								vsBlocked = true;
-							}
-						}
-						else if (g_filterLevel == 2)
-						{
-							// Precise match (level 2) — handle-first with size fallback
-							bool ibMatch = (filter.index_buffer_handle != 0)
-								? (commandListData.boundIndexBufferHandle == filter.index_buffer_handle)
-								: (commandListData.boundIndexBufferSize == filter.index_buffer_size);
-
-							if (isIndexed &&
-								ibMatch &&
-								commandListData.boundIndexBufferOffset == filter.index_buffer_offset &&
-								commandListData.boundIndexSize == filter.index_size)
-							{
-								bool match = false;
-								if (isIndirect || filter.index_count == 0)
-								{
-									match = true;
-								}
-								else if (index_count == filter.index_count &&
-										 first_index == filter.first_index &&
-										 vertex_offset == filter.vertex_offset)
-								{
-									match = true;
-								}
-
-								if (match)
-								{
-									if (filter.vertex_buffer_handle != 0 || filter.vertex_buffer_size != 0)
-									{
-										bool vbMatch = (filter.vertex_buffer_handle != 0)
-											? (commandListData.boundVertexBufferHandle == filter.vertex_buffer_handle)
-											: (commandListData.boundVertexBufferSize == filter.vertex_buffer_size);
-
-										if (vbMatch &&
-											commandListData.boundVertexBufferOffset == filter.vertex_buffer_offset &&
-											commandListData.boundVertexBufferStride == filter.vertex_buffer_stride)
-										{
-											vsBlocked = true;
-										}
-									}
-									else
-									{
-										vsBlocked = true;
-									}
-								}
-							}
-						}
-					}
+					// All other vertex shaders render normally during hover preview
+					vsBlocked = false;
 				}
 			}
-			
-			if (!vsBlocked && g_vertexShaderManager.isHuntedShaderMarked() && g_vertexShaderManager.getMarkedShaderHashes().count(shaderHash))
+			// 2. Hover Override Preview at Index Buffer Level (g_filterLevel > 0)
+			else if (g_filterLevel > 0 && g_hoveredHuntedIndexBufferIndex != -2)
 			{
-				std::lock_guard<std::mutex> lock(g_indexBufferMutex);
-				auto it = g_markedVertexIndexBuffers.find(shaderHash);
-				if (it == g_markedVertexIndexBuffers.end() || it->second.empty())
+				if (shaderHash == activeVS)
 				{
-					vsBlocked = true;
-				}
-				else
-				{
-					if (isIndexed)
+					if (g_hoveredHuntedIndexBufferIndex == -1) // Hovering over "All"
 					{
-						for (const auto& filter : it->second)
+						// If "All" is marked, we want to SHOW the entire vertex shader (vsBlocked = false).
+						// If unmarked, we HIDE it (vsBlocked = true).
+						std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+						auto markIt = g_markedVertexIndexBuffers.find(shaderHash);
+						bool isAllMarked = g_vertexShaderManager.isHuntedShaderMarked() &&
+										   (markIt == g_markedVertexIndexBuffers.end() || markIt->second.empty());
+						vsBlocked = !isAllMarked;
+					}
+					else // Hovering over a specific index buffer
+					{
+						std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+						auto colIt = g_collectedVertexIndexBuffers.find(shaderHash);
+						if (colIt != g_collectedVertexIndexBuffers.end() && g_hoveredHuntedIndexBufferIndex < (int)colIt->second.size())
 						{
-							if (filter.filter_level == 0)
-							{
-								vsBlocked = true;
-								break;
-							}
-							else if (filter.filter_level == 1)
+							const auto& filter = colIt->second[g_hoveredHuntedIndexBufferIndex];
+							bool matches = false;
+							if (g_filterLevel == 1)
 							{
 								// Stable geometric match
-								if (filter.index_count == index_count &&
+								if (isIndexed &&
+									filter.index_count == index_count &&
 									filter.first_index == first_index &&
 									filter.vertex_offset == vertex_offset &&
 									filter.index_size == commandListData.boundIndexSize &&
 									filter.vertex_buffer_stride == commandListData.boundVertexBufferStride &&
 									filter.vertex_buffer_offset == commandListData.boundVertexBufferOffset)
 								{
-									vsBlocked = true;
-									break;
+									matches = true;
 								}
 							}
-							else
+							else if (g_filterLevel == 2)
 							{
-								// Precise match (level 2) — handle-first with size fallback
+								// Precise match
 								bool ibMatch = (filter.index_buffer_handle != 0)
 									? (commandListData.boundIndexBufferHandle == filter.index_buffer_handle)
 									: (commandListData.boundIndexBufferSize == filter.index_buffer_size);
 
-								if (ibMatch &&
+								if (isIndexed &&
+									ibMatch &&
 									commandListData.boundIndexBufferOffset == filter.index_buffer_offset &&
 									commandListData.boundIndexSize == filter.index_size)
 								{
@@ -710,14 +963,217 @@ bool blockDrawCallForCommandList(command_list* commandList, bool isIndexed = fal
 												commandListData.boundVertexBufferOffset == filter.vertex_buffer_offset &&
 												commandListData.boundVertexBufferStride == filter.vertex_buffer_stride)
 											{
-												vsBlocked = true;
-												break;
+												matches = true;
 											}
 										}
 										else
 										{
-											vsBlocked = true;
-											break;
+											matches = true;
+										}
+									}
+								}
+							}
+
+							if (matches)
+							{
+								// If the hovered index buffer filter is marked, SHOW it (vsBlocked = false).
+								// If unmarked, HIDE it (vsBlocked = true).
+								auto markIt = g_markedVertexIndexBuffers.find(shaderHash);
+								bool isFilterMarked = false;
+								if (markIt != g_markedVertexIndexBuffers.end())
+								{
+									isFilterMarked = std::find(markIt->second.begin(), markIt->second.end(), filter) != markIt->second.end();
+								}
+								vsBlocked = !isFilterMarked;
+							}
+							// If draw call doesn't match the hovered filter, leave it rendering normally.
+							// (vsBlocked stays false; standard marked-filter check handles its own blocking)
+						}
+						// No collected filters for this VS yet — render normally.
+					}
+				}
+				else
+				{
+					// Other vertex shaders render normally during hover preview
+					vsBlocked = false;
+				}
+			}
+			// 3. Normal Hunting (no active hover preview)
+			else
+			{
+				// Standard hunting blocking logic
+				if (activeVS == shaderHash)
+				{
+					if (g_filterLevel == 0)
+					{
+						// Active VS is blocked (hidden) to identify it
+						vsBlocked = true;
+					}
+					else
+					{
+						// Drill down active index buffer filter selection
+						if (g_activeHuntedIndexBufferIndex == -1)
+						{
+							// All option
+							std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+							auto markIt = g_markedVertexIndexBuffers.find(shaderHash);
+							bool isAllMarked = g_vertexShaderManager.isHuntedShaderMarked() &&
+											   (markIt == g_markedVertexIndexBuffers.end() || markIt->second.empty());
+							vsBlocked = !isAllMarked;
+						}
+						else
+						{
+							std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+							auto it = g_collectedVertexIndexBuffers.find(shaderHash);
+							if (it != g_collectedVertexIndexBuffers.end() && g_activeHuntedIndexBufferIndex < (int)it->second.size())
+							{
+								const auto& filter = it->second[g_activeHuntedIndexBufferIndex];
+								bool matches = false;
+								if (g_filterLevel == 1)
+								{
+									if (isIndexed &&
+										filter.index_count == index_count &&
+										filter.first_index == first_index &&
+										filter.vertex_offset == vertex_offset &&
+										filter.index_size == commandListData.boundIndexSize &&
+										filter.vertex_buffer_stride == commandListData.boundVertexBufferStride &&
+										filter.vertex_buffer_offset == commandListData.boundVertexBufferOffset)
+									{
+										matches = true;
+									}
+								}
+								else if (g_filterLevel == 2)
+								{
+									bool ibMatch = (filter.index_buffer_handle != 0)
+										? (commandListData.boundIndexBufferHandle == filter.index_buffer_handle)
+										: (commandListData.boundIndexBufferSize == filter.index_buffer_size);
+
+									if (isIndexed &&
+										ibMatch &&
+										commandListData.boundIndexBufferOffset == filter.index_buffer_offset &&
+										commandListData.boundIndexSize == filter.index_size)
+									{
+										bool match = false;
+										if (isIndirect || filter.index_count == 0)
+										{
+											match = true;
+										}
+										else if (index_count == filter.index_count &&
+												 first_index == filter.first_index &&
+												 vertex_offset == filter.vertex_offset)
+										{
+											match = true;
+										}
+
+										if (match)
+										{
+											if (filter.vertex_buffer_handle != 0 || filter.vertex_buffer_size != 0)
+											{
+												bool vbMatch = (filter.vertex_buffer_handle != 0)
+													? (commandListData.boundVertexBufferHandle == filter.vertex_buffer_handle)
+													: (commandListData.boundVertexBufferSize == filter.vertex_buffer_size);
+
+												if (vbMatch &&
+													commandListData.boundVertexBufferOffset == filter.vertex_buffer_offset &&
+													commandListData.boundVertexBufferStride == filter.vertex_buffer_stride)
+												{
+													matches = true;
+												}
+											}
+											else
+											{
+												matches = true;
+											}
+										}
+									}
+								}
+
+								if (matches)
+								{
+									// Active selection block (hidden) to identify it
+									vsBlocked = true;
+								}
+							}
+						}
+					}
+				}
+				
+				// Standard marked filters checking for non-active or when we are not hovering/overriding
+				if (!vsBlocked && g_vertexShaderManager.isHuntedShaderMarked() && g_vertexShaderManager.getMarkedShaderHashes().count(shaderHash))
+				{
+					std::lock_guard<std::mutex> lock(g_indexBufferMutex);
+					auto it = g_markedVertexIndexBuffers.find(shaderHash);
+					if (it == g_markedVertexIndexBuffers.end() || it->second.empty())
+					{
+						vsBlocked = true;
+					}
+					else
+					{
+						if (isIndexed)
+						{
+							for (const auto& filter : it->second)
+							{
+								if (filter.filter_level == 0)
+								{
+									vsBlocked = true;
+									break;
+								}
+								else if (filter.filter_level == 1)
+								{
+									if (filter.index_count == index_count &&
+										filter.first_index == first_index &&
+										filter.vertex_offset == vertex_offset &&
+										filter.index_size == commandListData.boundIndexSize &&
+										filter.vertex_buffer_stride == commandListData.boundVertexBufferStride &&
+										filter.vertex_buffer_offset == commandListData.boundVertexBufferOffset)
+									{
+										vsBlocked = true;
+										break;
+									}
+								}
+								else
+								{
+									bool ibMatch = (filter.index_buffer_handle != 0)
+										? (commandListData.boundIndexBufferHandle == filter.index_buffer_handle)
+										: (commandListData.boundIndexBufferSize == filter.index_buffer_size);
+
+									if (ibMatch &&
+										commandListData.boundIndexBufferOffset == filter.index_buffer_offset &&
+										commandListData.boundIndexSize == filter.index_size)
+									{
+										bool match = false;
+										if (isIndirect || filter.index_count == 0)
+										{
+											match = true;
+										}
+										else if (index_count == filter.index_count &&
+												 first_index == filter.first_index &&
+												 vertex_offset == filter.vertex_offset)
+										{
+											match = true;
+										}
+
+										if (match)
+										{
+											if (filter.vertex_buffer_handle != 0 || filter.vertex_buffer_size != 0)
+											{
+												bool vbMatch = (filter.vertex_buffer_handle != 0)
+													? (commandListData.boundVertexBufferHandle == filter.vertex_buffer_handle)
+													: (commandListData.boundVertexBufferSize == filter.vertex_buffer_size);
+
+												if (vbMatch &&
+													commandListData.boundVertexBufferOffset == filter.vertex_buffer_offset &&
+													commandListData.boundVertexBufferStride == filter.vertex_buffer_stride)
+												{
+													vsBlocked = true;
+													break;
+												}
+											}
+											else
+											{
+												vsBlocked = true;
+												break;
+											}
 										}
 									}
 								}
@@ -828,14 +1284,20 @@ static void onReshadePresent(effect_runtime* runtime)
 	if(runtime->is_key_pressed(VK_NUMPAD1))
 	{
 		g_pixelShaderManager.huntPreviousShader(runtime->is_key_down(VK_CONTROL));
+		g_selectedShaderTab = 1;
+		g_forceSelectTab = true;
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD2))
 	{
 		g_pixelShaderManager.huntNextShader(runtime->is_key_down(VK_CONTROL));
+		g_selectedShaderTab = 1;
+		g_forceSelectTab = true;
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD3))
 	{
 		g_pixelShaderManager.toggleMarkOnHuntedShader();
+		g_selectedShaderTab = 1;
+		g_forceSelectTab = true;
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD4))
 	{
@@ -870,6 +1332,8 @@ static void onReshadePresent(effect_runtime* runtime)
 			g_filterLevel = 0;
 			g_activeHuntedIndexBufferIndex = -1;
 		}
+		g_selectedShaderTab = 0;
+		g_forceSelectTab = true;
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD5))
 	{
@@ -904,6 +1368,8 @@ static void onReshadePresent(effect_runtime* runtime)
 			g_filterLevel = 0;
 			g_activeHuntedIndexBufferIndex = -1;
 		}
+		g_selectedShaderTab = 0;
+		g_forceSelectTab = true;
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD6))
 	{
@@ -940,6 +1406,8 @@ static void onReshadePresent(effect_runtime* runtime)
 		{
 			g_vertexShaderManager.toggleMarkOnHuntedShader();
 		}
+		g_selectedShaderTab = 0;
+		g_forceSelectTab = true;
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD0))
 	{
@@ -982,18 +1450,26 @@ static void onReshadePresent(effect_runtime* runtime)
 				}
 			}
 		}
+		g_selectedShaderTab = 0;
+		g_forceSelectTab = true;
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD7))
 	{
 		g_computeShaderManager.huntPreviousShader(runtime->is_key_down(VK_CONTROL));
+		g_selectedShaderTab = 2;
+		g_forceSelectTab = true;
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD8))
 	{
 		g_computeShaderManager.huntNextShader(runtime->is_key_down(VK_CONTROL));
+		g_selectedShaderTab = 2;
+		g_forceSelectTab = true;
 	}
 	if(runtime->is_key_pressed(VK_NUMPAD9))
 	{
 		g_computeShaderManager.toggleMarkOnHuntedShader();
+		g_selectedShaderTab = 2;
+		g_forceSelectTab = true;
 	}
 }
 
@@ -1078,6 +1554,8 @@ void startShaderEditing(ToggleGroup& groupEditing)
 	g_pixelShaderManager.startHuntingMode(groupEditing.getPixelShaderHashes());
 	g_vertexShaderManager.startHuntingMode(groupEditing.getVertexShaderHashes());
 	g_computeShaderManager.startHuntingMode(groupEditing.getComputeShaderHashes());
+	g_selectedShaderTab = 0;
+	g_forceSelectTab = true;
 
 	{
 		std::lock_guard<std::mutex> lock(g_indexBufferMutex);

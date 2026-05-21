@@ -245,19 +245,45 @@ namespace ShaderToggler
 
 	bool ShaderManager::isBlockedShader(uint32_t shaderHash)
 	{
-		bool toReturn = false;
-		if(_isInHuntingMode)
+		if (shaderHash <= 0)
 		{
-			// get the shader hash bound to this pipeline handle
-			toReturn |= shaderHash<=0 ? false : _activeHuntedShaderHash == shaderHash;
-		}
-		if(_hideMarkedShaders)
-		{
-			// check if the shader hash is part of the toggle group
-			toReturn |= _markedShaderHashes.count(shaderHash)==1;
+			return false;
 		}
 
-		return toReturn;
+		if (_isInHuntingMode)
+		{
+			// 1. Hover override: if any shader is hovered, handle it specifically
+			if (_hoveredHuntedShaderHash > 0)
+			{
+				if (_hoveredHuntedShaderHash == shaderHash)
+				{
+					// If hovered item is marked, we want to SHOW it (block = false).
+					// If hovered item is unmarked, we want to HIDE it (block = true).
+					std::shared_lock lock(_markedShaderHashMutex);
+					return _markedShaderHashes.count(shaderHash) == 0;
+				}
+				// When hovering something else, don't interfere with other shaders.
+				// Fall through to the normal active/marked checks below.
+			}
+
+			// 2. Active selection: the currently hunted shader is always hidden
+			if (_activeHuntedShaderHash == shaderHash)
+			{
+				return true;
+			}
+		}
+
+		// 3. Normal marked-shader hiding (outside hunting hover context)
+		if (_hideMarkedShaders)
+		{
+			std::shared_lock lock(_markedShaderHashMutex);
+			if (_markedShaderHashes.count(shaderHash) == 1)
+			{
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 
@@ -300,5 +326,36 @@ namespace ShaderToggler
 			return 0;
 		}
 		return _handleToShaderHash.at(handle);
+	}
+
+	std::vector<uint32_t> ShaderManager::getCollectedShaderHashes() const
+	{
+		std::vector<uint32_t> result;
+		// Safe to read _collectedActiveShaderHashes since we are in hunting mode
+		result.insert(result.end(), _collectedActiveShaderHashes.begin(), _collectedActiveShaderHashes.end());
+		return result;
+	}
+
+	void ShaderManager::setActiveHuntedShaderIndex(int index)
+	{
+		_activeHuntedShaderIndex = index;
+		setActiveHuntedShaderHandle();
+	}
+
+	void ShaderManager::toggleMarkOnShader(uint32_t shaderHash)
+	{
+		if(shaderHash <= 0)
+		{
+			return;
+		}
+		std::unique_lock lock(_markedShaderHashMutex);
+		if(_markedShaderHashes.count(shaderHash)==1)
+		{
+			_markedShaderHashes.erase(shaderHash);
+		}
+		else
+		{
+			_markedShaderHashes.emplace(shaderHash);
+		}
 	}
 }

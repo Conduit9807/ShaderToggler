@@ -98,6 +98,12 @@ namespace ShaderToggler
 		int getActiveHuntedShaderIndex() { return _activeHuntedShaderIndex; }
 		void toggleHideMarkedShaders() { _hideMarkedShaders=!_hideMarkedShaders;}
 
+		std::vector<uint32_t> getCollectedShaderHashes() const;
+		void setActiveHuntedShaderIndex(int index);
+		void toggleMarkOnShader(uint32_t shaderHash);
+		void setHoveredHuntedShaderHash(uint32_t hash) { _hoveredHuntedShaderHash = hash; }
+		uint32_t getHoveredHuntedShaderHash() const { return _hoveredHuntedShaderHash; }
+
 		bool isHuntedShaderMarked()
 		{
 			std::shared_lock lock(_markedShaderHashMutex);
@@ -133,6 +139,7 @@ namespace ShaderToggler
 		bool _isInHuntingMode = false;
 		int _activeHuntedShaderIndex = -1;
 		uint32_t _activeHuntedShaderHash;
+		uint32_t _hoveredHuntedShaderHash = 0;
 		std::shared_mutex _collectedActiveHandlesMutex;
 		std::shared_mutex _hashHandlesMutex;
 		std::shared_mutex _markedShaderHashMutex;
